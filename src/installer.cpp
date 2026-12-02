@@ -35,10 +35,6 @@ int ConnectUnix(const std::string& path) {
   return fd;
 }
 
-bool Terminal(v1::InstallPhase p) {
-  return p == v1::PHASE_DONE_AWAITING_REBOOT || p == v1::PHASE_FAILED || p == v1::PHASE_CANCELLED;
-}
-
 v1::Slot Other(v1::Slot s) { return s == v1::SLOT_A ? v1::SLOT_B : v1::SLOT_A; }
 
 }  // namespace

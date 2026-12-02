@@ -10,11 +10,24 @@ find_package(Protobuf REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GRPCPP REQUIRED IMPORTED_TARGET grpc++)
-find_program(GRPC_CPP_PLUGIN grpc_cpp_plugin REQUIRED)
+
+# Code generators must match the libraries we link against. A leftover
+# grpc_cpp_plugin from another install (e.g. /usr/local/bin) emits stubs for a
+# different gRPC ABI (::grpc_impl::) that do not compile against the headers
+# found via pkg-config. On host builds prefer the plugin shipped alongside the
+# selected grpc++; cross builds (Yocto) pass -DGRPC_CPP_PLUGIN from the native
+# sysroot and are left alone.
+if(NOT CMAKE_CROSSCOMPILING AND EXISTS "${GRPCPP_PREFIX}/bin/grpc_cpp_plugin")
+  set(GRPC_CPP_PLUGIN "${GRPCPP_PREFIX}/bin/grpc_cpp_plugin" CACHE FILEPATH
+      "gRPC C++ code generator matching grpc++ ${GRPCPP_VERSION}" FORCE)
+elseif(NOT GRPC_CPP_PLUGIN)
+  find_program(GRPC_CPP_PLUGIN grpc_cpp_plugin REQUIRED)
+endif()
+
+# Yocto passes -DPROTOC_EXECUTABLE from the native sysroot.
 if(NOT PROTOC_EXECUTABLE)
   set(PROTOC_EXECUTABLE ${Protobuf_PROTOC_EXECUTABLE})
 endif()
-# Yocto passes -DPROTOC_EXECUTABLE / -DGRPC_CPP_PLUGIN from the native sysroot.
 if(NOT PROTOC_EXECUTABLE)
   find_program(PROTOC_EXECUTABLE protoc REQUIRED)
 endif()
