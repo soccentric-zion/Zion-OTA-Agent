@@ -1,0 +1,36 @@
+# Zion-OTA-Agent
+
+On-device OTA service for the Zion platform (Zynq UltraScale+ MPSoC, KR260/KV260).
+A C++17 gRPC server that listens on a local Unix socket (`/run/zion-ota/agent.sock`) and drives
+the A/B `swupdate` flow: report slot layout, receive a signed `.swu`, install it into the inactive
+slot with live progress, reboot on request, and confirm or roll back the new slot.
+
+Access is through an SSH tunnel only (the agent never listens on the network). The desktop client
+is [Zion-OTA-Desktop](https://github.com/soccentric-zion/Zion-OTA-Desktop).
+
+- API contract: [`proto/zion/ota/v1/ota.proto`](proto/zion/ota/v1/ota.proto) (owned by this repo)
+- Full design, milestones and test plan: `Plan.md` in the Zion repo
+
+## Status
+Implemented and tested against fakes (not yet on a board): GetInfo, GetLayout, resumable
+UploadPackage / GetUploadStatus, InspectPackage (RSA-SHA256 + hardware compatibility + downgrade),
+StartInstall / WatchInstall / CancelInstall (drives `swupdate-client`, reads swupdate's progress
+socket), Reboot, ConfirmSlot (with health gate), Rollback, DiscardPackage.
+
+## Build and test (host)
+```bash
+cmake -S . -B build && cmake --build build -j
+./build/zion-ota-tests              # unit tests (gtest)
+python3 -m pytest test/e2e          # end-to-end: real binary + fake device root + fake swupdate
+```
+Requires CMake 3.16+, a C++17 compiler, protobuf, gRPC, OpenSSL and (for e2e) `grpcio-tools`, `pytest`.
+
+## Run against a fake device
+```bash
+tools/make_fake_root.py /tmp/fakeroot --slot a --state confirmed
+./build/zion-ota-agent --socket /tmp/zo.sock --root /tmp/fakeroot --no-commands
+```
+`--root` makes every read and write go under that directory; `--no-commands` stops it running
+`mount`, `fw_setenv` or `reboot`.
+
+Yocto: recipe lives in `meta-zion` (`recipes-bsp/zion-ota-agent`).

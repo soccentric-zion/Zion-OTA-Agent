@@ -1,0 +1,18 @@
+[Unit]
+Description=Zion OTA agent (gRPC over a local Unix socket)
+After=local-fs.target
+RequiresMountsFor=/home
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/zion-ota-agent --socket /run/zion-ota/agent.sock
+Restart=on-failure
+# /run/zion-ota (0750 root:zion-ota) is created by tmpfiles.d, shipped by the Yocto recipe.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/boot /home /run/zion-ota /dev /tmp /etc/fw_env.config
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
