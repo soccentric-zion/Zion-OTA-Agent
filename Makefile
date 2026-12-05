@@ -4,6 +4,20 @@
 # The CMake build lives in $(BUILD_DIR) (default: build/).
 
 BUILD_DIR ?= build
+
+# Default build path is Docker (docker/Dockerfile), so a stock host needs only
+# make + Docker. BUILD_IN_DOCKER=0 uses the host toolchain.
+BUILD_IN_DOCKER ?= 1
+DOCKER_IMAGE ?= zion-ota-agent-build
+DOCKER_TTY   := $(shell [ -t 0 ] && echo -t)
+ifeq ($(BUILD_IN_DOCKER),1)
+RUN       := docker run --rm -i $(DOCKER_TTY) -u $(shell id -u):$(shell id -g) -e HOME=/tmp \
+             -v $(CURDIR):$(CURDIR) -w $(CURDIR) $(DOCKER_IMAGE)
+IMAGE_DEP := docker-image
+else
+RUN       :=
+IMAGE_DEP :=
+endif
 CMAKE     ?= cmake
 
 .PHONY: all build test clean help
@@ -12,12 +26,12 @@ CMAKE     ?= cmake
 
 all: build
 
-build:
-	$(CMAKE) -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
-	$(CMAKE) --build $(BUILD_DIR) --parallel
+build: $(IMAGE_DEP)
+	$(RUN) $(CMAKE) -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
+	$(RUN) $(CMAKE) --build $(BUILD_DIR) --parallel
 
 test: build
-	cd $(BUILD_DIR) && ctest --output-on-failure
+	$(RUN) ctest --test-dir $(BUILD_DIR) --output-on-failure
 
 clean:
 	rm -rf $(BUILD_DIR)
@@ -28,3 +42,24 @@ help:
 	@echo "  make test    Build and run the unit tests"
 	@echo "  make clean   Remove $(BUILD_DIR)/"
 	@echo "  make help    Show this help"
+
+docker-image: docker-install ## Build the build container (once; rebuilt when docker/Dockerfile or deps change)
+	@docker image inspect $(DOCKER_IMAGE) >/dev/null 2>&1 || \
+		docker build -t $(DOCKER_IMAGE) -f docker/Dockerfile .
+
+# Host prerequisites. Never uses sudo: Docker must already be installed and
+# the current user must be in the docker group. Everything else (buildx,
+# emulation, toolchains) is fetched through Docker into $$HOME.
+.PHONY: setup docker-install
+setup: docker-install ## Prepare host: Docker access, buildx, emulation (no sudo)
+	@docker buildx version >/dev/null 2>&1 || { \
+		echo "Installing docker buildx plugin into $$HOME/.docker/cli-plugins..."; \
+		mkdir -p "$$HOME/.docker/cli-plugins" && \
+		c=$$(docker create docker/buildx-bin /buildx) && \
+		docker cp "$$c:/buildx" "$$HOME/.docker/cli-plugins/docker-buildx" && \
+		docker rm "$$c" >/dev/null; }
+	@echo "Host is ready."
+
+docker-install: ## Verify Docker is installed and usable without sudo
+	@command -v docker >/dev/null 2>&1 || { echo "ERROR: Docker is not installed. Ask an admin to install it and add $$(id -un) to the docker group."; exit 1; }
+	@docker info >/dev/null 2>&1 || { echo "ERROR: cannot reach the Docker daemon as $$(id -un). Add this user to the docker group."; exit 1; }
