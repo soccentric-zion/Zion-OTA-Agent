@@ -7,6 +7,7 @@
 // boot watchdog or the agent's own recovery ends on one bootable slot.
 #pragma once
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -45,7 +46,10 @@ class BootControl {
   std::optional<InstallJournal> Journal() const;
   std::optional<BootStateFile> StateFile() const;
   std::string BootId() const;
+  // Restarts the device after the delay, and asks again every minute until it goes down.
   void Reboot(unsigned delay_seconds);
+  // Why the last attempt to restart failed, or empty.
+  std::string RebootProblem() const;
 
  private:
   std::string Path(const std::string& p) const { return root_ + p; }
@@ -56,6 +60,13 @@ class BootControl {
   bool run_;
   std::function<void(unsigned)> reboot_hook_;
   std::mutex mu_;
+
+  struct RebootState {
+    std::mutex mu;
+    bool running = false;
+    std::string problem;
+  };
+  std::shared_ptr<RebootState> reboot_ = std::make_shared<RebootState>();
 };
 
 }  // namespace zion::ota

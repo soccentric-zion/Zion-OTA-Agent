@@ -16,6 +16,8 @@ grpc::Status OtaServiceImpl::GetInfo(grpc::ServerContext*, const v1::GetInfoRequ
 grpc::Status OtaServiceImpl::GetLayout(grpc::ServerContext*, const v1::GetLayoutRequest*, v1::GetLayoutResponse* out) {
   *out = d_.reader->Layout();
   out->set_install_phase(d_.installer->phase());
+  const std::string problem = d_.boot->RebootProblem();
+  if (!problem.empty()) out->set_target_blocked_reason(problem);
   return grpc::Status::OK;
 }
 
@@ -156,6 +158,9 @@ grpc::Status OtaServiceImpl::CancelInstall(grpc::ServerContext*, const v1::Cance
 grpc::Status OtaServiceImpl::Reboot(grpc::ServerContext*, const v1::RebootRequest*, v1::RebootResponse* out) {
   if (d_.installer->phase() != v1::PHASE_DONE_AWAITING_REBOOT)
     return Fail(grpc::StatusCode::FAILED_PRECONDITION, kNotReadyToReboot, "no finished install is waiting for a reboot");
+  // The restart comes after this answer, so a failure can only be reported to the next caller.
+  const std::string problem = d_.boot->RebootProblem();
+  if (!problem.empty()) return Fail(grpc::StatusCode::UNAVAILABLE, kRebootFailed, problem);
   d_.boot->Reboot(d_.default_reboot_delay);
   out->set_scheduled(true);
   return grpc::Status::OK;

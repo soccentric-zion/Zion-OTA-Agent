@@ -1,6 +1,10 @@
 // Confirm / rollback / recovery on real files, including the states a power cut leaves behind.
 #include "boot_control.h"
 
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+
 #include "fake_root.h"
 
 using namespace zion::ota;
@@ -104,4 +108,24 @@ TEST(BootControl, RollbackDecisionBlocksConfirm) {
   r.Write("/boot/boot_state", "slot=b\ntries_remaining=0\nconfirmed=false\nrollback=true\n");
   std::string d;
   EXPECT_FALSE(b.Confirm(r.Reader()->Layout(), v1::SLOT_B, true, &d).ok());
+}
+
+// The unit's sandbox lets the agent talk to systemd but not write to /run/systemd, as reboot(8) does.
+TEST(BootControl, RebootAsksSystemdAndReportsFailure) {
+  const std::string old = getenv("PATH");
+  for (const bool works : {false, true}) {
+    FakeRoot r;
+    r.Write("/systemctl", "#!/bin/sh\necho \"$@\" >> " + r.dir + "/log\nexit " + (works ? "0" : "1") + "\n");
+    std::filesystem::permissions(r.dir + "/systemctl", std::filesystem::perms::owner_all);
+    setenv("PATH", (r.dir + ":" + old).c_str(), 1);
+    BootControl b(r.dir, true);
+    b.Reboot(0);
+    b.Reboot(0);  // one request is enough
+    for (int i = 0; i < 500 && r.Read("/log").empty(); ++i)  // sync() can be slow
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    EXPECT_EQ(r.Read("/log"), "start --no-block --job-mode=replace-irreversibly reboot.target\n");
+    EXPECT_EQ(b.RebootProblem().find("could not be restarted") == std::string::npos, works);
+  }
+  setenv("PATH", old.c_str(), 1);
 }

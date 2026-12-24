@@ -9,6 +9,7 @@
 #include <cstring>
 #include <iostream>
 #include <thread>
+#include <utility>
 
 #include "util/file.h"
 #include "util/proc.h"
@@ -197,16 +198,32 @@ bool BootControl::ArmTrial(v1::Slot slot) {
 
 void BootControl::Reboot(unsigned delay) {
   if (!reboot_hook_ && !run_) return;
+  {
+    std::lock_guard<std::mutex> l(reboot_->mu);
+    if (!reboot_hook_ && std::exchange(reboot_->running, true)) return;
+  }
   // Copies, so the thread does not depend on this object.
-  std::thread([hook = reboot_hook_, delay] {
+  std::thread([hook = reboot_hook_, state = reboot_, delay] {
     std::this_thread::sleep_for(std::chrono::seconds(delay));
     ::sync();
     if (hook) { hook(delay); return; }
     for (;;) {  // a rollback is only complete after the restart, so keep asking
-      if (RunCommand({"/sbin/reboot"}) != 0) std::cerr << "zion-ota-agent: reboot command failed\n";
+      // Not reboot(8): it wants to delete a file in /run/systemd, which the unit's sandbox forbids.
+      const int rc = RunCommand({"systemctl", "start", "--no-block", "--job-mode=replace-irreversibly", "reboot.target"});
+      if (rc != 0) std::cerr << "zion-ota-agent: ERROR: cannot restart the device: systemctl exited with status " << rc << "\n";
+      {
+        std::lock_guard<std::mutex> l(state->mu);
+        state->problem = rc == 0 ? "" : "the device could not be restarted (systemctl exited with status " +
+                                            std::to_string(rc) + "); restart it by hand";
+      }
       std::this_thread::sleep_for(std::chrono::seconds(60));
     }
   }).detach();
+}
+
+std::string BootControl::RebootProblem() const {
+  std::lock_guard<std::mutex> l(reboot_->mu);
+  return reboot_->problem;
 }
 
 }  // namespace zion::ota
