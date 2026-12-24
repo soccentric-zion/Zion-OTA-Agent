@@ -2,6 +2,7 @@
 // Layout: <dir>/<id>.part while uploading, <dir>/<id>.swu when complete. id = 32 hex chars.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -18,7 +19,8 @@ class PackageStore {
   static bool ValidId(const std::string& id);
 
   // Opens (or resumes) an upload. On success returns an fd opened for appending in *fd.
-  grpc::Status Begin(const v1::UploadHeader& h, uint64_t free_bytes, std::string* id,
+  // `free_bytes` is asked after older packages were removed.
+  grpc::Status Begin(const v1::UploadHeader& h, const std::function<uint64_t()>& free_bytes, std::string* id,
                      uint64_t* received, int* fd);
   // Verifies size + sha256 and promotes <id>.part to <id>.swu.
   grpc::Status Finish(const std::string& id, uint64_t size, const std::string& sha256_hex);

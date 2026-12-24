@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cstdio>
 #include <fstream>
 
@@ -30,6 +31,10 @@ std::string NewId() {
   return id;
 }
 
+bool ValidSha(const std::string& s) {
+  return s.empty() || (s.size() == 64 && s.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos);
+}
+
 }  // namespace
 
 PackageStore::PackageStore(std::string dir) : dir_(std::move(dir)) {
@@ -46,7 +51,7 @@ bool PackageStore::ValidId(const std::string& id) {
   return true;
 }
 
-grpc::Status PackageStore::Begin(const v1::UploadHeader& h, uint64_t free_bytes, std::string* id,
+grpc::Status PackageStore::Begin(const v1::UploadHeader& h, const std::function<uint64_t()>& free_bytes, std::string* id,
                                  uint64_t* received, int* fd) {
   std::lock_guard<std::mutex> l(mu_);
   if (h.size_bytes() == 0)
@@ -57,6 +62,10 @@ grpc::Status PackageStore::Begin(const v1::UploadHeader& h, uint64_t free_bytes,
   const bool has_id = !h.upload_id().empty();
   if (has_id && !ValidId(h.upload_id()))
     return Fail(grpc::StatusCode::INVALID_ARGUMENT, kBadUpload, "invalid upload_id");
+  if (has_id && h.upload_id() == pinned_)
+    return Fail(grpc::StatusCode::ABORTED, kInstallInProgress, "this package is being installed");
+  if (!ValidSha(h.sha256()))
+    return Fail(grpc::StatusCode::INVALID_ARGUMENT, kBadUpload, "sha256 must be 64 hex digits");
   if (has_id && FileSize(Part(h.upload_id()), &have)) {
     *id = h.upload_id();
     if (have != h.resume_offset())
@@ -71,10 +80,11 @@ grpc::Status PackageStore::Begin(const v1::UploadHeader& h, uint64_t free_bytes,
     ::unlink(Part(*id).c_str());
   }
   const uint64_t remaining = h.size_bytes() > have ? h.size_bytes() - have : 0;
-  if (remaining + remaining / 10 > free_bytes)
+  const uint64_t available = free_bytes();
+  if (remaining > available || remaining / 10 > available - remaining)
     return Fail(grpc::StatusCode::RESOURCE_EXHAUSTED, kNoSpace,
                 "not enough staging space: need " + std::to_string(remaining) + " bytes, have " +
-                    std::to_string(free_bytes));
+                    std::to_string(available));
   *fd = ::open(Part(*id).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
   if (*fd < 0)
     return grpc::Status(grpc::StatusCode::INTERNAL, "cannot open staging file");
@@ -82,12 +92,15 @@ grpc::Status PackageStore::Begin(const v1::UploadHeader& h, uint64_t free_bytes,
   return grpc::Status::OK;
 }
 
-grpc::Status PackageStore::Finish(const std::string& id, uint64_t size, const std::string& sha) {
+grpc::Status PackageStore::Finish(const std::string& id, uint64_t size, const std::string& sha_hex) {
+  std::string sha = sha_hex;
+  for (char& c : sha) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   std::lock_guard<std::mutex> l(mu_);
   uint64_t have = 0;
   if (!FileSize(Part(id), &have))
     return Fail(grpc::StatusCode::NOT_FOUND, kBadUpload, "no upload in progress");
   if (have != size) {
+    if (have > size) ::unlink(Part(id).c_str());  // cannot be completed any more
     return Fail(grpc::StatusCode::DATA_LOSS, kChecksumMismatch,
                 "size mismatch: got " + std::to_string(have) + ", expected " + std::to_string(size));
   }

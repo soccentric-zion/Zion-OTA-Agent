@@ -1,6 +1,9 @@
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 
 #include "boot_control.h"
 #include "event_bus.h"
@@ -39,7 +42,19 @@ class OtaServiceImpl final : public v1::Ota::Service {
   grpc::Status DiscardPackage(grpc::ServerContext*, const v1::DiscardRequest*, v1::DiscardResponse*) override;
 
  private:
+  // One upload at a time. The same upload_id takes over from its own stale stream (dropped tunnel);
+  // another client only when the current one has sent nothing for a minute.
+  bool AcquireUpload(const std::string& id, grpc::ServerContext* ctx);
+  void ReleaseUpload();
+  grpc::Status ReceivePackage(const v1::UploadHeader& header, grpc::ServerReader<v1::UploadRequest>* in,
+                              v1::UploadResponse* out);
+
   Deps d_;
+  std::mutex up_mu_;
+  std::condition_variable up_cv_;
+  grpc::ServerContext* up_ctx_ = nullptr;  // the active upload
+  std::string up_id_;
+  std::chrono::steady_clock::time_point up_last_;
 };
 
 }  // namespace zion::ota

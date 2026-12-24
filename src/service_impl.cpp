@@ -2,6 +2,7 @@
 
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 
 namespace zion::ota {
@@ -18,7 +19,27 @@ grpc::Status OtaServiceImpl::GetLayout(grpc::ServerContext*, const v1::GetLayout
   return grpc::Status::OK;
 }
 
-grpc::Status OtaServiceImpl::UploadPackage(grpc::ServerContext*, grpc::ServerReader<v1::UploadRequest>* in,
+bool OtaServiceImpl::AcquireUpload(const std::string& id, grpc::ServerContext* ctx) {
+  using namespace std::chrono_literals;
+  std::unique_lock<std::mutex> l(up_mu_);
+  if (up_ctx_) {
+    if ((id.empty() || id != up_id_) && std::chrono::steady_clock::now() - up_last_ < 60s) return false;
+    up_ctx_->TryCancel();
+    if (!up_cv_.wait_for(l, 5s, [&] { return up_ctx_ == nullptr; })) return false;
+  }
+  up_ctx_ = ctx;
+  up_id_ = id;
+  up_last_ = std::chrono::steady_clock::now();
+  return true;
+}
+
+void OtaServiceImpl::ReleaseUpload() {
+  std::lock_guard<std::mutex> l(up_mu_);
+  up_ctx_ = nullptr;
+  up_cv_.notify_all();
+}
+
+grpc::Status OtaServiceImpl::UploadPackage(grpc::ServerContext* ctx, grpc::ServerReader<v1::UploadRequest>* in,
                                            v1::UploadResponse* out) {
   if (d_.installer->Active())
     return Fail(grpc::StatusCode::ABORTED, kInstallInProgress, "an install is in progress");
@@ -26,15 +47,32 @@ grpc::Status OtaServiceImpl::UploadPackage(grpc::ServerContext*, grpc::ServerRea
   if (!in->Read(&req) || !req.has_header())
     return Fail(grpc::StatusCode::INVALID_ARGUMENT, kBadUpload, "first message must be the header");
   const v1::UploadHeader header = req.header();
+  if (!AcquireUpload(header.upload_id(), ctx))
+    return Fail(grpc::StatusCode::ABORTED, kInstallInProgress, "another upload is in progress");
+  const auto st = ReceivePackage(header, in, out);
+  ReleaseUpload();
+  return st;
+}
 
+grpc::Status OtaServiceImpl::ReceivePackage(const v1::UploadHeader& header, grpc::ServerReader<v1::UploadRequest>* in,
+                                            v1::UploadResponse* out) {
+  v1::UploadRequest req;
   std::string id;
   uint64_t received = 0;
   int fd = -1;
-  auto st = d_.store->Begin(header, d_.reader->StagingFreeBytes(), &id, &received, &fd);
+  auto st = d_.store->Begin(header, [&] { return d_.reader->StagingFreeBytes(); }, &id, &received, &fd);
   if (!st.ok()) return st;
+  { std::lock_guard<std::mutex> l(up_mu_); up_id_ = id; }  // the agent may have picked it
 
   grpc::Status result = grpc::Status::OK;
+  bool full = false;
+  auto write_failed = [&] {
+    full = errno == ENOSPC || errno == EDQUOT;
+    result = full ? Fail(grpc::StatusCode::RESOURCE_EXHAUSTED, kNoSpace, "the staging area is full")
+                  : grpc::Status(grpc::StatusCode::INTERNAL, "write to staging failed");
+  };
   while (in->Read(&req)) {
+    { std::lock_guard<std::mutex> l(up_mu_); up_last_ = std::chrono::steady_clock::now(); }
     if (!req.has_chunk()) { result = Fail(grpc::StatusCode::INVALID_ARGUMENT, kBadUpload, "expected a chunk"); break; }
     const std::string& data = req.chunk().data();
     if (data.size() > (1u << 20)) { result = Fail(grpc::StatusCode::INVALID_ARGUMENT, kBadUpload, "chunk too large"); break; }
@@ -42,14 +80,16 @@ grpc::Status OtaServiceImpl::UploadPackage(grpc::ServerContext*, grpc::ServerRea
     size_t off = 0;
     while (off < data.size()) {
       ssize_t n = ::write(fd, data.data() + off, data.size() - off);
-      if (n <= 0) { result = grpc::Status(grpc::StatusCode::INTERNAL, "write to staging failed"); break; }
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) { write_failed(); break; }
       off += static_cast<size_t>(n);
     }
     if (!result.ok()) break;
     received += data.size();
   }
-  ::fsync(fd);
+  if (::fsync(fd) != 0 && result.ok()) write_failed();
   ::close(fd);
+  if (full) d_.store->Discard(id);  // do not leave /home full for everyone else
   if (!result.ok()) return result;
   if (received != header.size_bytes())  // client went away: keep the partial file so it can resume
     return Fail(grpc::StatusCode::CANCELLED, kBadUpload,

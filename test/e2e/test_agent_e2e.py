@@ -506,3 +506,69 @@ def test_unknown_hardware_or_version_is_refused(dev, tmp_path, keys):
     with pytest.raises(grpc.RpcError) as e:
         dev.stub.StartInstall(pb.StartInstallRequest(package_id=r.package_id, allow_downgrade=True))
     assert code_of(e.value) == 1002
+
+
+def header_only(pb, stub, uid, size=100, go=None, chunk=b""):
+    """An upload that sends a header (and maybe a chunk) and then stays open until `go` is set."""
+    def gen():
+        yield pb.UploadRequest(header=pb.UploadHeader(filename="x", size_bytes=size, upload_id=uid))
+        if chunk:
+            yield pb.UploadRequest(chunk=pb.UploadChunk(data=chunk))
+        go.wait(20)
+    return stub.UploadPackage.future(gen())
+
+
+def wait_part(dev, uid, size):
+    part = dev.root / "home/zion-ota/staging" / f"{uid}.part"
+    for _ in range(100):
+        if part.exists() and part.stat().st_size == size:
+            return part
+        time.sleep(0.05)
+    raise AssertionError("no partial upload")
+
+
+def test_second_client_cannot_disturb_an_upload(dev, tmp_path, keys):
+    pb, go = dev.pb, threading.Event()
+    first = header_only(pb, dev.stub, "a" * 32, go=go, chunk=b"12345")
+    part = wait_part(dev, "a" * 32, 5)
+    with pytest.raises(grpc.RpcError) as e:
+        dev.upload(make_swu(tmp_path / "ok.swu", keys[0]))
+    assert code_of(e.value) == 1007 and part.exists()
+    assert not first.done()
+    go.set()
+
+
+def test_reconnecting_client_takes_over_its_stale_stream(dev, tmp_path, keys):
+    pb, go = dev.pb, threading.Event()
+    swu = make_swu(tmp_path / "ok.swu", keys[0])
+    old = header_only(pb, dev.stub, "b" * 32, size=swu.stat().st_size, go=go, chunk=swu.read_bytes()[:1000])
+    wait_part(dev, "b" * 32, 1000)
+    assert dev.upload(swu, upload_id="b" * 32, offset=1000).sha256_ok
+    assert old.exception(10) is not None
+    go.set()
+
+
+def test_full_disk_during_upload(dev, tmp_path, keys):
+    part = dev.root / "home/zion-ota/staging" / ("c" * 32 + ".part")
+    part.symlink_to("/dev/full")
+    with pytest.raises(grpc.RpcError) as e:
+        dev.upload(make_swu(tmp_path / "ok.swu", keys[0]), upload_id="c" * 32)
+    assert code_of(e.value) == 1004
+    assert not part.is_symlink()
+
+
+def test_truncated_package_is_refused(dev, tmp_path, keys):
+    swu = make_swu(tmp_path / "ok.swu", keys[0])
+    swu.write_bytes(swu.read_bytes()[:-1200])
+    r = dev.upload(swu)
+    with pytest.raises(grpc.RpcError) as e:
+        dev.stub.StartInstall(dev.pb.StartInstallRequest(package_id=r.package_id))
+    assert code_of(e.value) == 1001
+
+
+def test_malformed_ids_and_hashes_are_refused(dev):
+    pb = dev.pb
+    for kw in ({"upload_id": "../../../boot/Image"}, {"sha256": "zz"}):
+        with pytest.raises(grpc.RpcError) as e:
+            dev.stub.UploadPackage(iter([pb.UploadRequest(header=pb.UploadHeader(size_bytes=1, **kw))]))
+        assert code_of(e.value) == 1014
