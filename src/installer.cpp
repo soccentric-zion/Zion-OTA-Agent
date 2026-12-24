@@ -3,18 +3,18 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <ctime>
+#include <iostream>
 #include <vector>
 
-extern char** environ;
+#include "util/proc.h"
 
 namespace zion::ota {
 namespace {
@@ -23,19 +23,6 @@ std::string NewInstallId() {
   static std::atomic<unsigned> n{0};
   return "inst-" + std::to_string(::time(nullptr)) + "-" + std::to_string(n++);
 }
-
-int ConnectUnix(const std::string& path) {
-  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return -1;
-  sockaddr_un a{};
-  a.sun_family = AF_UNIX;
-  if (path.size() >= sizeof a.sun_path) { ::close(fd); return -1; }
-  std::strncpy(a.sun_path, path.c_str(), sizeof a.sun_path - 1);
-  if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) { ::close(fd); return -1; }
-  return fd;
-}
-
-v1::Slot Other(v1::Slot s) { return s == v1::SLOT_A ? v1::SLOT_B : v1::SLOT_A; }
 
 }  // namespace
 
@@ -46,7 +33,7 @@ Installer::Installer(InstallerConfig cfg, std::shared_ptr<const StateReader> rea
       bus_(std::move(bus)), boot_(std::move(boot)) {}
 
 Installer::~Installer() {
-  cancel_ = true;
+  stopping_ = true;  // leaves the journal in place: Recover() settles the install after the restart
   if (int pid = child_.load()) ::kill(pid, SIGTERM);
   if (worker_.joinable()) worker_.join();
 }
@@ -76,15 +63,20 @@ void Installer::Emit(v1::InstallPhase phase, uint32_t percent, const std::string
   bus_->Append(std::move(e));
 }
 
-grpc::Status Installer::Start(const v1::StartInstallRequest& req, v1::StartInstallResponse* resp) {
-  std::unique_lock<std::mutex> lk(mu_);
-  if (active_)
-    return Fail(grpc::StatusCode::ABORTED, kInstallInProgress, "another install is in progress");
-  if (phase_ == v1::PHASE_DONE_AWAITING_REBOOT)
-    return Fail(grpc::StatusCode::FAILED_PRECONDITION, kInstallInProgress,
-                "an install already finished and is waiting for a reboot");
-  lk.unlock();
+grpc::Status Installer::Exclusive(const std::function<grpc::Status()>& fn) {
+  std::unique_lock<std::mutex> l(mu_);
+  if (active_) return Fail(grpc::StatusCode::ABORTED, kInstallInProgress, "an install is in progress");
+  active_ = true;
+  l.unlock();
+  const grpc::Status st = fn();
+  l.lock();
+  active_ = false;
+  if (st.ok() && phase_ == v1::PHASE_DONE_AWAITING_REBOOT) phase_ = v1::PHASE_IDLE;  // it was cancelled
+  return st;
+}
 
+grpc::Status Installer::Check(const v1::StartInstallRequest& req, std::string* pkg, InstallJournal* j,
+                              std::string* version) {
   const v1::GetLayoutResponse layout = reader_->Layout();
   const v1::SlotInfo* running = layout.slot_a().running() ? &layout.slot_a()
                               : layout.slot_b().running() ? &layout.slot_b() : nullptr;
@@ -92,46 +84,72 @@ grpc::Status Installer::Start(const v1::StartInstallRequest& req, v1::StartInsta
     return Fail(grpc::StatusCode::FAILED_PRECONDITION, kStateChanged, layout.target_blocked_reason());
   if (running->health() == v1::SLOT_HEALTH_TRIAL)
     return Fail(grpc::StatusCode::FAILED_PRECONDITION, kSlotInTrial, layout.target_blocked_reason());
+  if (!running->next_boot())
+    return Fail(grpc::StatusCode::FAILED_PRECONDITION, kInstallInProgress, layout.target_blocked_reason());
   if (!req.expected_running_version().empty() && req.expected_running_version() != running->os_version())
     return Fail(grpc::StatusCode::ABORTED, kStateChanged,
                 "device is now running " + running->os_version() + ", expected " + req.expected_running_version());
-  v1::Slot target = req.target();
-  if (target == v1::SLOT_UNSPECIFIED) target = Other(running->slot());
-  if (target == running->slot())
+  j->target = req.target() == v1::SLOT_UNSPECIFIED ? OtherSlot(running->slot()) : req.target();
+  if (j->target != OtherSlot(running->slot()))
     return Fail(grpc::StatusCode::FAILED_PRECONDITION, kTargetIsRunning, "cannot install into the running slot");
 
-  const std::string pkg = store_->PackagePath(req.package_id());
-  if (pkg.empty())
+  *pkg = store_->PackagePath(req.package_id());
+  if (pkg->empty())
     return Fail(grpc::StatusCode::NOT_FOUND, kNoSuchPackage, "no such staged package");
 
   const auto info = reader_->Info();
-  const auto insp = InspectPackage(pkg, {cfg_.pubkey_path, info.hardware_revision(), running->os_version()});
+  const auto insp = InspectPackage(*pkg, {cfg_.pubkey_path, info.hardware_revision(), running->os_version()});
   if (!insp.signature_valid())
     return Fail(grpc::StatusCode::FAILED_PRECONDITION, kSignatureInvalid, insp.signature_detail());
   if (!insp.compatible())
     return Fail(grpc::StatusCode::FAILED_PRECONDITION, kHardwareIncompatible, insp.compat_detail());
-  if (!req.allow_downgrade() && !insp.package_version().empty() && !running->os_version().empty() &&
-      CompareVersions(insp.package_version(), running->os_version()) < 0)
-    return Fail(grpc::StatusCode::FAILED_PRECONDITION, kDowngradeRefused,
-                "package " + insp.package_version() + " is older than running " + running->os_version());
+  if (!req.allow_downgrade()) {
+    if (insp.package_version().empty() || running->os_version().empty())
+      return Fail(grpc::StatusCode::FAILED_PRECONDITION, kDowngradeRefused,
+                  "cannot rule out a downgrade: the package or the running system has no version");
+    if (CompareVersions(insp.package_version(), running->os_version()) < 0)
+      return Fail(grpc::StatusCode::FAILED_PRECONDITION, kDowngradeRefused,
+                  "package " + insp.package_version() + " is older than running " + running->os_version());
+  }
+  *version = insp.package_version();
+  return grpc::Status::OK;
+}
 
-  lk.lock();
-  if (active_)
-    return Fail(grpc::StatusCode::ABORTED, kInstallInProgress, "another install is in progress");
-  if (worker_.joinable()) worker_.join();  // previous worker has finished (active_ is false)
-  install_id_ = NewInstallId();
-  active_ = true;
-  cancel_ = false;
-  phase_ = v1::PHASE_VERIFYING;
-  const std::string id = install_id_;
-  store_->Pin(req.package_id());
+grpc::Status Installer::Start(const v1::StartInstallRequest& req, v1::StartInstallResponse* resp) {
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    if (active_)
+      return Fail(grpc::StatusCode::ABORTED, kInstallInProgress, "another install is in progress");
+    active_ = true;  // from here on every other client is refused
+  }
+  store_->Pin(req.package_id());  // before the check, so the checked file is the installed one
+  std::string pkg, version;
+  InstallJournal j;
+  j.install_id = NewInstallId();
+  j.package_id = req.package_id();
+  grpc::Status st;
+  {
+    auto boot = boot_->Lock();
+    st = Check(req, &pkg, &j, &version);
+    if (st.ok()) st = boot_->BeginInstall(j);
+  }
+  if (!st.ok()) {
+    store_->Unpin();
+    std::lock_guard<std::mutex> l(mu_);
+    active_ = false;
+    return st;
+  }
+  if (worker_.joinable()) worker_.join();  // the previous worker has finished: active_ was false
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    install_id_ = j.install_id;
+    cancel_ = false;
+  }
   bus_->Reset();
-  lk.unlock();
-
-  Emit(v1::PHASE_VERIFYING, 0, "", 0, "package verified: version " + insp.package_version());
-  worker_ = std::thread(&Installer::Run, this, pkg, id, target);
-  resp->set_install_id(id);
-  resp->set_target(target);
+  Emit(v1::PHASE_VERIFYING, 0, "", 0, "package verified: version " + version);
+  resp->set_install_id(j.install_id);
+  resp->set_target(j.target);
+  worker_ = std::thread(&Installer::Run, this, pkg, j);
   return grpc::Status::OK;
 }
 
@@ -139,7 +157,7 @@ grpc::Status Installer::Cancel(const std::string& id, std::string* detail, bool*
   std::lock_guard<std::mutex> l(mu_);
   *cancelled = false;
   if (!active_ || (!id.empty() && id != install_id_)) { *detail = "no matching install is running"; return grpc::Status::OK; }
-  if (phase_ == v1::PHASE_WRITING_ROOTFS || phase_ == v1::PHASE_WRITING_BOOT || phase_ == v1::PHASE_FINALIZING) {
+  if (resuming_ || phase_ == v1::PHASE_WRITING_ROOTFS || phase_ == v1::PHASE_WRITING_BOOT || phase_ == v1::PHASE_FINALIZING) {
     *detail = "too late to cancel: the target slot is already being written";
     return grpc::Status::OK;
   }
@@ -150,13 +168,110 @@ grpc::Status Installer::Cancel(const std::string& id, std::string* detail, bool*
   return grpc::Status::OK;
 }
 
-void Installer::Run(std::string pkg, std::string id, v1::Slot target) {
-  (void)id;
-  auto finish = [&](v1::InstallPhase p, const std::string& err, uint32_t code) {
-    Emit(p, p == v1::PHASE_DONE_AWAITING_REBOOT ? 100 : 0, "", 0, "", err, code);
-    store_->Unpin();
+void Installer::Finish(v1::InstallPhase p, const std::string& error, uint32_t code) {
+  // Release the installer before the final event: a client may act on it at once.
+  store_->Unpin();
+  { std::lock_guard<std::mutex> l(mu_); active_ = false; resuming_ = false; phase_ = p; }
+  if (!error.empty()) std::cerr << "zion-ota-agent: install failed: " << error << "\n";
+  Emit(p, p == v1::PHASE_DONE_AWAITING_REBOOT ? 100 : 0, "", 0, "", error, code);
+}
+
+SwupdateState Installer::WaitForSwupdate() {
+  int unreachable = 0;
+  while (!stopping_) {
+    const SwupdateState s = QuerySwupdate(cfg_.ctrl_socket);
+    if (s == SwupdateState::kUnreachable ? ++unreachable >= 10 : s != SwupdateState::kBusy) return s;
+    if (s == SwupdateState::kBusy) unreachable = 0;
+    ::usleep(500 * 1000);
+  }
+  return SwupdateState::kBusy;
+}
+
+bool Installer::Armed(v1::Slot target) const {
+  const auto l = reader_->Layout();
+  const v1::SlotInfo& t = target == v1::SLOT_A ? l.slot_a() : l.slot_b();
+  const auto st = boot_->StateFile();
+  return t.next_boot() && !t.running() && l.boot_state().upgrade_pending() && st && st->slot == target &&
+         !st->confirmed && !st->rollback;
+}
+
+void Installer::Undo(v1::Slot target, std::string* error) {
+  auto boot = boot_->Lock();
+  std::string problem;
+  if (!boot_->Revert(OtherSlot(target), v1::SLOT_UNSPECIFIED, &problem) || !problem.empty())
+    *error += (error->empty() ? "" : "; ") + problem;
+}
+
+void Installer::Recover() {
+  auto boot = boot_->Lock();
+  const auto layout = reader_->Layout();
+  const v1::Slot running = layout.slot_a().running() ? v1::SLOT_A
+                         : layout.slot_b().running() ? v1::SLOT_B : v1::SLOT_UNSPECIFIED;
+  if (running == v1::SLOT_UNSPECIFIED) {
+    std::cerr << "zion-ota-agent: ERROR: running slot unknown; updates cannot be confirmed or installed\n";
+    return;
+  }
+  const auto st = boot_->StateFile();
+  const auto j = boot_->Journal();
+  std::string problem;
+  if (j && j->boot_id == boot_->BootId() && !j->installed) {
+    // Only the agent restarted. swupdate is a separate daemon and may still be writing.
     std::lock_guard<std::mutex> l(mu_);
-    active_ = false;
+    install_id_ = j->install_id;
+    active_ = resuming_ = true;
+    phase_ = v1::PHASE_PREPARING;
+    store_->Pin(j->package_id);
+    worker_ = std::thread(&Installer::ResumeInstall, this, *j);
+    return;
+  }
+  if (j && j->target == running) {
+    if (st && st->slot == running) {
+      if (st->confirmed) boot_->ForgetInstall();  // a confirm was cut off after its decisive step
+    } else {
+      // Power failed inside post-install, after it had selected the slot.
+      std::cerr << "zion-ota-agent: update was not armed completely; putting this slot on trial\n";
+      boot_->ArmTrial(running);
+    }
+    return;
+  }
+  if (Armed(OtherSlot(running))) {
+    std::lock_guard<std::mutex> l(mu_);
+    if (j) install_id_ = j->install_id;
+    phase_ = v1::PHASE_DONE_AWAITING_REBOOT;
+    return;
+  }
+  const bool other_failed = (st && !st->confirmed && st->slot == OtherSlot(running)) || (j && j->installed);
+  if (!j && !other_failed) return;
+  // An install was interrupted, or the bootloader gave up on the new slot. Keep this one.
+  std::cerr << "zion-ota-agent: " << (other_failed ? "the updated slot was rolled back" : "an install was interrupted")
+            << "; cleaning up\n";
+  boot_->Revert(running, other_failed ? OtherSlot(running) : v1::SLOT_UNSPECIFIED, &problem);
+  if (!problem.empty()) std::cerr << "zion-ota-agent: ERROR: " << problem << "\n";
+}
+
+void Installer::ResumeInstall(InstallJournal j) {
+  Emit(v1::PHASE_PREPARING, 0, "", 0, "the update agent restarted; waiting for swupdate to finish");
+  const SwupdateState s = WaitForSwupdate();
+  if (stopping_) return;
+  if (s == SwupdateState::kIdleLastSucceeded && Armed(j.target)) {
+    { auto boot = boot_->Lock(); boot_->MarkInstalled(); }
+    store_->Unpin();
+    store_->Discard(j.package_id);
+    Finish(v1::PHASE_DONE_AWAITING_REBOOT, "", 0);
+    return;
+  }
+  std::string error = "the update agent restarted during the install; install it again";
+  Undo(j.target, &error);
+  Finish(v1::PHASE_FAILED, error, kSwupdateFailed);
+}
+
+void Installer::Run(std::string pkg, InstallJournal j) {
+  auto fail = [&](std::string error) {
+    WaitForSwupdate();  // it may still be running after its client is gone
+    if (stopping_) return;
+    Undo(j.target, &error);
+    if (cancel_) Finish(v1::PHASE_CANCELLED, "", 0);
+    else Finish(v1::PHASE_FAILED, error, kSwupdateFailed);
   };
 
   // Connect to swupdate's progress socket first so no early message is missed.
@@ -174,28 +289,23 @@ void Installer::Run(std::string pkg, std::string id, v1::Slot target) {
   Emit(v1::PHASE_PREPARING, 0, "", 0, prog_ok ? "connected to swupdate progress" : "swupdate progress unavailable; using exit status only");
 
   int out[2];
-  if (::pipe2(out, O_CLOEXEC) != 0) { finish(v1::PHASE_FAILED, "cannot create pipe", kSwupdateFailed); return; }
-  posix_spawn_file_actions_t fa;
-  posix_spawn_file_actions_init(&fa);
-  posix_spawn_file_actions_adddup2(&fa, out[1], 1);
-  posix_spawn_file_actions_adddup2(&fa, out[1], 2);
-  std::vector<std::string> argv = {cfg_.swupdate_client, "-s", cfg_.ctrl_socket, "-g", cfg_.progress_socket, pkg};
-  std::vector<char*> av;
-  for (auto& a : argv) av.push_back(a.data());
-  av.push_back(nullptr);
-  pid_t pid = 0;
-  int rc = posix_spawn(&pid, cfg_.swupdate_client.c_str(), &fa, nullptr, av.data(), environ);
-  posix_spawn_file_actions_destroy(&fa);
+  if (::pipe2(out, O_CLOEXEC) != 0) {
+    if (prog >= 0) ::close(prog);
+    fail("cannot create pipe");
+    return;
+  }
+  const int pid = Spawn({cfg_.swupdate_client, "-s", cfg_.ctrl_socket, "-g", cfg_.progress_socket, pkg}, out[1]);
   ::close(out[1]);
-  if (rc != 0) {
+  if (pid < 0) {
     ::close(out[0]);
     if (prog >= 0) ::close(prog);
-    finish(v1::PHASE_FAILED, "cannot start " + cfg_.swupdate_client, kSwupdateFailed);
+    fail("cannot start " + cfg_.swupdate_client);
     return;
   }
   child_ = pid;
+  if (cancel_ || stopping_) ::kill(pid, SIGTERM);  // asked for before there was a child
 
-  bool wrote_boot = false, saw_failure = false, saw_success = false, child_done = false, pipe_open = true;
+  bool saw_failure = false, child_done = false, pipe_open = true;
   int exit_status = -1;
   std::string linebuf, fail_info;
   std::string pbuf;
@@ -208,10 +318,10 @@ void Installer::Run(std::string pkg, std::string id, v1::Slot target) {
     std::string info(m.info, std::min<size_t>(strnlen(m.info, sizeof m.info), m.infolen ? m.infolen : sizeof m.info));
     uint32_t pct = m.nsteps ? std::min<uint32_t>(100, ((m.cur_step ? m.cur_step - 1 : 0) * 100 + m.cur_percent) / m.nsteps) : last_pct;
     if (m.status == SW_FAILURE) { saw_failure = true; fail_info = info; return; }
-    if (m.status == SW_SUCCESS || m.status == SW_DONE) { saw_success = true; return; }
+    if (m.status == SW_SUCCESS || m.status == SW_DONE) return;
     if (m.status != SW_RUN && m.status != SW_PROGRESS && m.status != SW_START) return;
     if (hnd == "raw") ph = v1::PHASE_WRITING_ROOTFS;
-    else if (hnd == "rawfile") { ph = v1::PHASE_WRITING_BOOT; wrote_boot = true; }
+    else if (hnd == "rawfile") ph = v1::PHASE_WRITING_BOOT;
     else if (hnd == "shellscript") ph = (phase() >= v1::PHASE_WRITING_ROOTFS) ? v1::PHASE_FINALIZING : v1::PHASE_PREPARING;
     last_pct = std::max(last_pct, pct);
     Emit(ph, last_pct, img, m.cur_percent, "", "", 0);
@@ -223,7 +333,7 @@ void Installer::Run(std::string pkg, std::string id, v1::Slot target) {
     if (fds[0].revents & (POLLIN | POLLHUP)) {
       char b[4096];
       ssize_t n = ::read(out[0], b, sizeof b);
-      if (n <= 0) { pipe_open = false; }
+      if (n <= 0) { if (n == 0 || errno != EINTR) pipe_open = false; }
       else {
         linebuf.append(b, static_cast<size_t>(n));
         size_t nl;
@@ -274,28 +384,21 @@ void Installer::Run(std::string pkg, std::string id, v1::Slot target) {
   }
   if (prog >= 0) ::close(prog);
 
-  if (cancel_) {
-    { std::string d; auto lk2 = boot_->Lock(); boot_->Revert(Other(target), v1::SLOT_UNSPECIFIED, &d); }
-    finish(v1::PHASE_CANCELLED, "", 0);
-    return;
-  }
-  const bool ok = exit_status == 0 && !saw_failure;
-  if (!ok) {
-    { std::string d; auto lk2 = boot_->Lock(); boot_->Revert(Other(target), v1::SLOT_UNSPECIFIED, &d); }
-    std::string msg = !fail_info.empty() ? fail_info : "swupdate-client exited with status " + std::to_string(exit_status);
-    finish(v1::PHASE_FAILED, msg, kSwupdateFailed);
+  if (stopping_) return;
+
+  if (cancel_ || exit_status != 0 || saw_failure) {
+    fail(!fail_info.empty() ? fail_info : "swupdate-client exited with status " + std::to_string(exit_status));
     return;
   }
   // The post-install script must have armed the new slot; verify before reporting success.
-  const auto after = reader_->Layout();
-  const v1::SlotInfo& t = target == v1::SLOT_A ? after.slot_a() : after.slot_b();
-  if (!t.next_boot() || !after.boot_state().upgrade_pending()) {
-    { std::string d; auto lk2 = boot_->Lock(); boot_->Revert(Other(target), v1::SLOT_UNSPECIFIED, &d); }
-    finish(v1::PHASE_FAILED, "install finished but the new slot was not armed for boot", kSwupdateFailed);
+  if (!Armed(j.target)) {
+    fail("install finished but the new slot was not armed for boot");
     return;
   }
-  (void)saw_success;
-  finish(v1::PHASE_DONE_AWAITING_REBOOT, "", 0);
+  { auto boot = boot_->Lock(); boot_->MarkInstalled(); }
+  store_->Unpin();
+  store_->Discard(j.package_id);  // written to the slot; do not keep its copy on /home
+  Finish(v1::PHASE_DONE_AWAITING_REBOOT, "", 0);
 }
 
 }  // namespace zion::ota

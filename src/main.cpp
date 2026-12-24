@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -88,6 +89,7 @@ int main(int argc, char** argv) {
   deps.installer = std::make_shared<zion::ota::Installer>(
       zion::ota::InstallerConfig{args.swupdate_client, args.ctrl_socket, args.progress_socket, args.pubkey},
       reader, deps.store, deps.bus, deps.boot);
+  deps.installer->Recover();
   zion::ota::OtaServiceImpl service(deps);
 
   if (args.socket.size() >= sizeof(sockaddr_un::sun_path)) {
@@ -96,11 +98,12 @@ int main(int argc, char** argv) {
     return 2;
   }
   ::unlink(args.socket.c_str());
-  ::umask(0117);  // socket is created 0660
+  const mode_t old_umask = ::umask(0117);  // socket is created 0660
   grpc::ServerBuilder builder;
   builder.AddListeningPort("unix:" + args.socket, grpc::InsecureServerCredentials());
   builder.RegisterService(&service);
   std::unique_ptr<grpc::Server> server = builder.BuildAndStart();
+  ::umask(old_umask);
   if (!server) {
     std::cerr << "zion-ota-agent: cannot listen on " << args.socket << "\n";
     return 1;
@@ -119,7 +122,8 @@ int main(int argc, char** argv) {
     const timespec tick{0, 200 * 1000 * 1000};
     while (!stopping.load()) {
       if (sigtimedwait(&set, nullptr, &tick) > 0) {
-        server->Shutdown();
+        // Do not wait for clients that watch or upload.
+        server->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(2));
         return;
       }
     }

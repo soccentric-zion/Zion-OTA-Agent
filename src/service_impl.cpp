@@ -123,6 +123,7 @@ grpc::Status OtaServiceImpl::Reboot(grpc::ServerContext*, const v1::RebootReques
 
 grpc::Status OtaServiceImpl::ConfirmSlot(grpc::ServerContext*, const v1::ConfirmSlotRequest* in, v1::ConfirmSlotResponse* out) {
   std::string detail;
+  auto boot = d_.boot->Lock();
   auto st = d_.boot->Confirm(d_.reader->Layout(), in->slot(), in->force(), &detail);
   out->set_confirmed(st.ok());
   out->set_detail(detail);
@@ -130,16 +131,17 @@ grpc::Status OtaServiceImpl::ConfirmSlot(grpc::ServerContext*, const v1::Confirm
 }
 
 grpc::Status OtaServiceImpl::Rollback(grpc::ServerContext*, const v1::RollbackRequest*, v1::RollbackResponse* out) {
-  if (d_.installer->Active())
-    return Fail(grpc::StatusCode::ABORTED, kInstallInProgress, "an install is in progress");
-  std::string detail;
-  bool reboot = false;
-  auto st = d_.boot->Rollback(d_.reader->Layout(), &detail, &reboot);
-  if (!st.ok()) return st;
-  out->set_detail(detail);
-  if (reboot) d_.boot->Reboot(d_.default_reboot_delay);
-  out->set_scheduled(reboot);
-  return grpc::Status::OK;
+  return d_.installer->Exclusive([&] {
+    std::string detail;
+    bool reboot = false;
+    auto boot = d_.boot->Lock();
+    auto st = d_.boot->Rollback(d_.reader->Layout(), &detail, &reboot);
+    if (!st.ok()) return st;
+    out->set_detail(detail);
+    if (reboot) d_.boot->Reboot(d_.default_reboot_delay);
+    out->set_scheduled(reboot);
+    return st;
+  });
 }
 
 grpc::Status OtaServiceImpl::DiscardPackage(grpc::ServerContext*, const v1::DiscardRequest* in, v1::DiscardResponse*) {

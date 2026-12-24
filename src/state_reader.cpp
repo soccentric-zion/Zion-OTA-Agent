@@ -60,8 +60,14 @@ v1::GetInfoResponse StateReader::Info() const {
   std::string board = Trim(StripNul(rd("/proc/device-tree/model")));
   r.set_board(board);
 
-  // swupdate.cfg: identify: { hardware-revision = "1.0"; }
+  // swupdate matches packages against /etc/hwrevision ("<board> <revision>"); identify in
+  // swupdate.cfg is only the fallback.
   {
+    std::istringstream hw(rd("/etc/hwrevision"));
+    std::string name, rev;
+    if (hw >> name >> rev) r.set_hardware_revision(rev);
+  }
+  if (r.hardware_revision().empty()) {
     const std::string cfg = rd("/etc/swupdate/swupdate.cfg");
     auto pos = cfg.find("hardware-revision");
     if (pos != std::string::npos) {

@@ -157,8 +157,8 @@ v1::InspectResponse InspectPackage(const std::string& swu_path, const InspectInp
   }
 
   if (in.hardware_revision.empty()) {
-    r.set_compatible(true);
-    r.set_compat_detail("device hardware revision unknown; not checked");
+    r.set_compatible(false);
+    r.set_compat_detail("this device has no hardware revision (/etc/hwrevision); cannot tell whether the package fits");
   } else {
     bool ok = false;
     for (const auto& c : r.hardware_compat()) ok = ok || c == in.hardware_revision;

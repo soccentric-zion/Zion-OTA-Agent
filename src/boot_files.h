@@ -15,6 +15,7 @@ inline constexpr const char* kBootStatePath = "/boot/boot_state";
 inline constexpr const char* kJournalPath = "/boot/ota_journal";
 inline constexpr const char* kSlotBMarker = "/boot/slot_b";
 inline constexpr const char* kUpgradePending = "/boot/upgrade_pending";
+inline constexpr const char* kRollbackB = "/boot/rollback_b";  // U-Boot rolls back to B, not A
 inline constexpr const char* kBootOk = "/boot/boot_ok";
 
 v1::Slot OtherSlot(v1::Slot s);
@@ -37,7 +38,7 @@ struct InstallJournal {
   std::string boot_id;                          // boot in which the install ran
   v1::Slot target = v1::SLOT_UNSPECIFIED;
   bool installed = false;                       // the install finished; only the reboot is missing
-  std::map<std::string, std::string> sha256;    // shared boot file -> hash before the install
+  std::map<std::string, std::string> sha256;    // kernel files of the running slot -> hash before the install
 
   static std::optional<InstallJournal> Parse(const std::string& text);
   std::string Format() const;

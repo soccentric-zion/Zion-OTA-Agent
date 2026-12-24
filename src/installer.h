@@ -2,6 +2,7 @@
 // control socket) and translating swupdate's progress-socket messages into InstallEvents.
 #pragma once
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -13,6 +14,7 @@
 #include "package_inspector.h"
 #include "package_store.h"
 #include "state_reader.h"
+#include "swupdate_status.h"
 
 namespace zion::ota {
 
@@ -42,8 +44,15 @@ class Installer {
             std::shared_ptr<BootControl> boot);
   ~Installer();
 
+  // Call once before serving: finishes or undoes whatever a power cut, a rollback by the bootloader
+  // or an agent restart left behind. Waits in the background if swupdate is still working.
+  void Recover();
+
   grpc::Status Start(const v1::StartInstallRequest& req, v1::StartInstallResponse* resp);
   grpc::Status Cancel(const std::string& install_id, std::string* detail, bool* cancelled);
+
+  // Runs a boot-state change of a client while no install can run or start.
+  grpc::Status Exclusive(const std::function<grpc::Status()>& fn);
 
   bool Active() const;                       // an install is running right now
   v1::InstallPhase phase() const;
@@ -51,7 +60,13 @@ class Installer {
   bool Owns(const std::string& id) const;    // id is empty (= current/last) or matches
 
  private:
-  void Run(std::string pkg_path, std::string install_id, v1::Slot target);
+  grpc::Status Check(const v1::StartInstallRequest& req, std::string* pkg, InstallJournal* j, std::string* version);
+  void Run(std::string pkg_path, InstallJournal j);
+  void ResumeInstall(InstallJournal j);
+  SwupdateState WaitForSwupdate();           // until it is idle, gone, or the agent stops
+  bool Armed(v1::Slot target) const;         // the slot is completely set up for its first boot
+  void Undo(v1::Slot target, std::string* error);
+  void Finish(v1::InstallPhase p, const std::string& error, uint32_t code);
   void Emit(v1::InstallPhase phase, uint32_t percent, const std::string& step = "",
             uint32_t step_percent = 0, const std::string& log = "", const std::string& error = "",
             uint32_t code = 0);
@@ -67,7 +82,9 @@ class Installer {
   v1::InstallPhase phase_ = v1::PHASE_IDLE;
   std::string install_id_;
   bool active_ = false;
+  bool resuming_ = false;
   std::atomic<bool> cancel_{false};
+  std::atomic<bool> stopping_{false};
   std::atomic<int> child_{0};
   std::thread worker_;
 };

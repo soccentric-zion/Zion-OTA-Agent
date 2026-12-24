@@ -81,6 +81,9 @@ class FakeSwupdate:
         self.ctrl_path = str(base / "ctrl")
         self.mode = "ok"  # ok | fail_boot
         self.running_slot = "a"
+        self.busy = False
+        self.last_result = 0
+        self.hold = threading.Event(); self.hold.set()       # cleared: pause while writing the rootfs
         self.conns = []
         self.stop = False
         self.prog = socket.socket(socket.AF_UNIX); self.prog.bind(self.prog_path); self.prog.listen(4)
@@ -111,9 +114,22 @@ class FakeSwupdate:
                 c, _ = self.ctrl.accept()
             except OSError:
                 return
-            threading.Thread(target=self._install, args=(c,), daemon=True).start()
+            threading.Thread(target=self._serve_ctrl, args=(c,), daemon=True).start()
+
+    def _serve_ctrl(self, c):
+        if c.recv(4, socket.MSG_PEEK) == struct.pack("<I", 0x14052001):  # ipc_message GET_STATUS
+            c.recv(3120, socket.MSG_WAITALL)
+            c.sendall(struct.pack("<IIiii", 0x14052001, 1, 2 if self.busy else 0, self.last_result, 0).ljust(3120, b"\0"))
+            c.close()
+            return
+        self.busy = True
+        try:
+            self._install(c)
+        finally:
+            self.busy = False
 
     def _install(self, c):
+        self.last_result = 4  # FAILURE unless it completes
         c.makefile().readline()
         boot = self.root / "boot"
         target = "b" if self.running_slot == "a" else "a"
@@ -123,9 +139,13 @@ class FakeSwupdate:
             if (boot / f).exists():
                 shutil.copy(boot / f, boot / (f + ".prev"))
         time.sleep(0.15)
+        if self.mode == "cancellable" and c.recv(1) == b"":
+            self._send(4, info=b"stream ended")
+            return
         for pct in (0, 50, 100):
             self._send(2, 2, pct=pct, hnd=b"raw", img=b"rootfs.ext4.gz")
             time.sleep(0.1)
+            self.hold.wait(30)
         self._send(2, 3, pct=0, hnd=b"rawfile", img=b"Image")
         if self.mode == "fail_boot":
             (boot / "Image").write_bytes(b"GARBAGE")  # half-written kernel
@@ -140,8 +160,12 @@ class FakeSwupdate:
             (boot / "slot_b").touch()
         (boot / "upgrade_pending").touch()
         (boot / "boot_state").write_text(f"slot={target}\ntries_remaining=3\nconfirmed=false\n")
+        self.last_result = 3
         self._send(3)
-        c.sendall(b"OK\n"); c.close()
+        try:
+            c.sendall(b"OK\n"); c.close()
+        except OSError:
+            pass  # the client is gone
 
     def close(self):
         self.stop = True
@@ -150,7 +174,7 @@ class FakeSwupdate:
 
 
 class Device:
-    def __init__(self, pb, tmp, key, pub):
+    def __init__(self, pb, tmp, key, pub, extra=()):
         self.pb, self.stubs = pb
         self.base = Path(tempfile.mkdtemp(prefix="zo-"))
         self.root = self.base / "root"
@@ -161,16 +185,28 @@ class Device:
         shutil.copy(pub, self.root / "etc/swupdate/swupdate-public.pem")
         self.sw = FakeSwupdate(self.base, self.root)
         self.sock = str(self.base / "a.sock")
+        self.extra = list(extra)
+        self.start()
+
+    def start(self):
         self.proc = subprocess.Popen(
             [AGENT, "--socket", self.sock, "--root", str(self.root), "--group", "nogroup-zz",
              "--no-commands", "--swupdate-client", str(FAKE_CLIENT), "--swupdate-ctrl", self.sw.ctrl_path,
-             "--swupdate-progress", self.sw.prog_path], stderr=subprocess.PIPE)
+             "--swupdate-progress", self.sw.prog_path, *self.extra], stderr=subprocess.DEVNULL)
         for _ in range(50):
             if os.path.exists(self.sock):
                 break
             time.sleep(0.1)
         self.ch = grpc.insecure_channel("unix:" + self.sock)
         self.stub = self.stubs.OtaStub(self.ch)
+        grpc.channel_ready_future(self.ch).result(10)
+
+    def restart_agent(self, kill=False):
+        self.ch.close()
+        self.proc.kill() if kill else self.proc.terminate()
+        self.proc.wait(5)
+        Path(self.sock).unlink(missing_ok=True)
+        self.start()
 
     def reboot_into(self, slot, state):
         subprocess.run([sys.executable, str(MAKE_ROOT), str(self.root), "--slot", slot, "--state", state],
@@ -195,11 +231,13 @@ class Device:
         return self.stub.UploadPackage(gen())
 
     def close(self):
+        self.ch.close()
         self.proc.terminate()
         try:
             self.proc.wait(5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            raise
         self.sw.close()
         shutil.rmtree(self.base, ignore_errors=True)
 
@@ -380,3 +418,91 @@ def test_rollback_from_trial(dev):
     with pytest.raises(grpc.RpcError) as e:                        # nothing left to roll back
         dev.stub.Rollback(pb.RollbackRequest())
     assert code_of(e.value) == 1011
+
+
+def wait_phase(dev, *phases, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        p = dev.stub.GetLayout(dev.pb.GetLayoutRequest()).install_phase
+        if p in phases:
+            return p
+        time.sleep(0.05)
+    raise AssertionError(f"phase is {p}, wanted {phases}")
+
+
+def test_package_is_removed_after_install(dev, tmp_path, keys):
+    r = dev.upload(make_swu(tmp_path / "ok.swu", keys[0]))
+    run_install(dev, r.package_id)
+    assert list((dev.root / "home/zion-ota/staging").iterdir()) == []
+
+
+def test_agent_killed_during_install_that_succeeds(dev, tmp_path, keys):
+    pb = dev.pb
+    r = dev.upload(make_swu(tmp_path / "ok.swu", keys[0]))
+    dev.sw.hold.clear()
+    start = dev.stub.StartInstall(pb.StartInstallRequest(package_id=r.package_id))
+    wait_phase(dev, pb.PHASE_WRITING_ROOTFS)
+    dev.restart_agent(kill=True)
+    with pytest.raises(grpc.RpcError) as e:       # swupdate is still writing: nothing else may start
+        dev.stub.StartInstall(pb.StartInstallRequest(package_id=r.package_id))
+    assert code_of(e.value) == 1007
+    assert not dev.stub.CancelInstall(pb.CancelInstallRequest()).cancelled
+    dev.sw.hold.set()
+    ev = list(dev.stub.WatchInstall(pb.WatchInstallRequest(install_id=start.install_id)))
+    assert ev[-1].phase == pb.PHASE_DONE_AWAITING_REBOOT
+    dev.restart_agent()                           # the finished install survives another restart
+    assert dev.stub.Reboot(pb.RebootRequest()).scheduled
+
+
+def test_agent_stopped_during_install_that_fails(dev, tmp_path, keys):
+    pb = dev.pb
+    dev.sw.mode = "fail_boot"
+    r = dev.upload(make_swu(tmp_path / "ok.swu", keys[0]))
+    dev.sw.hold.clear()
+    dev.stub.StartInstall(pb.StartInstallRequest(package_id=r.package_id))
+    wait_phase(dev, pb.PHASE_WRITING_ROOTFS)
+    dev.restart_agent()
+    dev.sw.hold.set()
+    wait_phase(dev, pb.PHASE_FAILED)
+    assert (dev.root / "boot/Image").read_bytes() == b"OLDKERNEL" * 10
+    dev.sw.mode = "ok"                            # the package is still there: try again
+    _, ev = run_install(dev, r.package_id)
+    assert ev[-1].phase == pb.PHASE_DONE_AWAITING_REBOOT
+
+
+def test_cancel_stops_the_client(dev, tmp_path, keys):
+    pb = dev.pb
+    dev.sw.mode = "cancellable"                   # goes on only when the client is gone
+    r = dev.upload(make_swu(tmp_path / "ok.swu", keys[0]))
+    start = dev.stub.StartInstall(pb.StartInstallRequest(package_id=r.package_id))
+    wait_phase(dev, pb.PHASE_PREPARING)
+    assert dev.stub.CancelInstall(pb.CancelInstallRequest(install_id=start.install_id)).cancelled
+    ev = list(dev.stub.WatchInstall(pb.WatchInstallRequest(install_id=start.install_id), timeout=15))
+    assert ev[-1].phase == pb.PHASE_CANCELLED
+
+
+def test_rollback_of_a_pending_update_allows_a_new_install(dev, tmp_path, keys):
+    pb = dev.pb
+    r = dev.upload(make_swu(tmp_path / "ok.swu", keys[0]))
+    run_install(dev, r.package_id)
+    assert not dev.stub.Rollback(pb.RollbackRequest()).scheduled
+    l = dev.stub.GetLayout(pb.GetLayoutRequest())
+    assert l.slot_a.next_boot and l.recommended_target == pb.SLOT_B and l.install_phase == pb.PHASE_IDLE
+    with pytest.raises(grpc.RpcError) as e:
+        dev.stub.Reboot(pb.RebootRequest())
+    assert code_of(e.value) == 1011
+    r = dev.upload(make_swu(tmp_path / "ok.swu", keys[0]))
+    _, ev = run_install(dev, r.package_id)
+    assert ev[-1].phase == pb.PHASE_DONE_AWAITING_REBOOT
+
+
+def test_unknown_hardware_or_version_is_refused(dev, tmp_path, keys):
+    pb = dev.pb
+    r = dev.upload(make_swu(tmp_path / "ok.swu", keys[0], version=""))
+    with pytest.raises(grpc.RpcError) as e:
+        dev.stub.StartInstall(pb.StartInstallRequest(package_id=r.package_id))
+    assert code_of(e.value) == 1003
+    (dev.root / "etc/swupdate/swupdate.cfg").write_text("")
+    with pytest.raises(grpc.RpcError) as e:
+        dev.stub.StartInstall(pb.StartInstallRequest(package_id=r.package_id, allow_downgrade=True))
+    assert code_of(e.value) == 1002
