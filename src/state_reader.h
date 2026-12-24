@@ -21,9 +21,6 @@ class StateReader {
 
  private:
   v1::Partition PartitionByLabel(const std::string& label) const;
-  v1::SlotInfo BuildSlot(v1::Slot slot, const std::string& label, v1::Slot running,
-                         v1::Slot next_boot, const v1::BootState& bs, bool has_state_file,
-                         bool upgrade_pending, const std::string& running_version) const;
 
   std::shared_ptr<const Probe> probe_;
   std::string agent_version_;

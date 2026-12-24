@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <sstream>
 
+#include "boot_files.h"
+
 namespace zion::ota {
 namespace {
 
@@ -11,6 +13,7 @@ constexpr uint32_t kApiVersion = 1;
 constexpr const char* kLabelBoot = "boot";
 constexpr const char* kLabelSlotA = "rootfs-a";
 constexpr const char* kLabelSlotB = "rootfs-b";
+constexpr const char* kLabelPst = "pst";
 constexpr const char* kLabelHome = "home";
 
 std::string StripNul(std::string s) {
@@ -96,28 +99,30 @@ v1::Partition StateReader::PartitionByLabel(const std::string& label) const {
   return p;
 }
 
-v1::SlotInfo StateReader::BuildSlot(v1::Slot slot, const std::string& label, v1::Slot running,
-                                    v1::Slot next_boot, const v1::BootState& bs,
-                                    bool has_state_file, bool upgrade_pending,
-                                    const std::string& running_version) const {
-  v1::SlotInfo s;
-  s.set_slot(slot);
-  *s.mutable_partition() = PartitionByLabel(label);
-  const bool is_running = slot == running;
-  s.set_running(is_running);
-  s.set_next_boot(slot == next_boot);
-  if (is_running) {
-    // Only the running slot's version is readable without mounting the other rootfs.
-    s.set_os_version(running_version);
-    const bool on_trial = (upgrade_pending || has_state_file) && !bs.confirmed();
-    s.set_health(on_trial ? v1::SLOT_HEALTH_TRIAL : v1::SLOT_HEALTH_CONFIRMED);
-  } else if (slot == next_boot && upgrade_pending) {
-    s.set_health(v1::SLOT_HEALTH_PENDING_BOOT);
-  } else {
-    s.set_health(v1::SLOT_HEALTH_UNKNOWN);
+namespace {
+
+// Health of `slot` from the boot markers. boot_state names the slot it describes, so an update that
+// waits for its first boot, or that U-Boot already rolled back, is not mistaken for a trial of the
+// running slot.
+v1::SlotHealth Health(v1::Slot slot, v1::Slot running, v1::Slot next_boot, bool upgrade_pending,
+                      const std::optional<BootStateFile>& st) {
+  if (slot != running) {
+    if (slot == next_boot && upgrade_pending) return v1::SLOT_HEALTH_PENDING_BOOT;
+    if (st && st->failed_slot == slot) return v1::SLOT_HEALTH_FAILED;
+    if (st && !st->confirmed && st->slot == slot && !upgrade_pending) return v1::SLOT_HEALTH_FAILED;
+    return v1::SLOT_HEALTH_UNKNOWN;
   }
-  return s;
+  if (!st) return upgrade_pending && next_boot == slot ? v1::SLOT_HEALTH_TRIAL : v1::SLOT_HEALTH_CONFIRMED;
+  if (st->failed_slot == slot) return v1::SLOT_HEALTH_FAILED;  // rolled back, restart outstanding
+  if (st->slot == slot) return st->confirmed ? v1::SLOT_HEALTH_CONFIRMED : v1::SLOT_HEALTH_TRIAL;
+  if (st->slot == v1::SLOT_UNSPECIFIED)
+    return next_boot == slot && !st->confirmed ? v1::SLOT_HEALTH_TRIAL : v1::SLOT_HEALTH_CONFIRMED;
+  // The state is about the other slot. "Other slot confirmed" while this one was selected and booted
+  // means nobody ever judged this one: post-install was cut off half way.
+  return st->confirmed && next_boot == slot ? v1::SLOT_HEALTH_TRIAL : v1::SLOT_HEALTH_CONFIRMED;
 }
+
+}  // namespace
 
 v1::GetLayoutResponse StateReader::Layout() const {
   v1::GetLayoutResponse r;
@@ -133,36 +138,30 @@ v1::GetLayoutResponse StateReader::Layout() const {
   // Bootloader markers on the FAT /boot partition.
   const v1::Slot next_boot = probe_->Exists("/boot/slot_b") ? v1::SLOT_B : v1::SLOT_A;
   const bool upgrade_pending = probe_->Exists("/boot/upgrade_pending");
-  v1::BootState bs;
+  std::optional<BootStateFile> st;
+  if (auto text = probe_->ReadFile(kBootStatePath)) st = BootStateFile::Parse(*text);
+  v1::BootState& bs = *r.mutable_boot_state();
   bs.set_upgrade_pending(upgrade_pending);
-  bs.set_confirmed(true);
-  bool has_state_file = false;
-  if (auto st = probe_->ReadFile("/boot/boot_state")) {
-    has_state_file = true;
-    bs.set_confirmed(false);
-    std::istringstream in(*st);
-    std::string line;
-    while (std::getline(in, line)) {
-      line = Trim(line);
-      if (line.empty() || line[0] == '#') continue;
-      auto eq = line.find('=');
-      if (eq == std::string::npos) continue;
-      const std::string k = Trim(line.substr(0, eq)), v = Trim(line.substr(eq + 1));
-      if (k == "tries_remaining") bs.set_tries_remaining(static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10)));
-      else if (k == "confirmed") bs.set_confirmed(v == "true");
-    }
-  }
-  *r.mutable_boot_state() = bs;
+  bs.set_confirmed(!st || st->confirmed);
+  if (st) bs.set_tries_remaining(st->tries_remaining);
 
   const std::string osr = probe_->ReadFile("/etc/os-release").value_or("");
   std::string ver = OsReleaseValue(osr, "VERSION_ID");
   if (ver.empty()) ver = OsReleaseValue(osr, "VERSION");
 
-  *r.mutable_slot_a() = BuildSlot(v1::SLOT_A, kLabelSlotA, running, next_boot, bs,
-                                  has_state_file, upgrade_pending, ver);
-  *r.mutable_slot_b() = BuildSlot(v1::SLOT_B, kLabelSlotB, running, next_boot, bs,
-                                  has_state_file, upgrade_pending, ver);
+  auto slot = [&](v1::SlotInfo* s, v1::Slot which, const char* label) {
+    s->set_slot(which);
+    *s->mutable_partition() = PartitionByLabel(label);
+    s->set_running(which == running);
+    s->set_next_boot(which == next_boot);
+    s->set_health(Health(which, running, next_boot, upgrade_pending, st));
+    // Only the running slot's version is readable without mounting the other rootfs.
+    if (which == running) s->set_os_version(ver);
+  };
+  slot(r.mutable_slot_a(), v1::SLOT_A, kLabelSlotA);
+  slot(r.mutable_slot_b(), v1::SLOT_B, kLabelSlotB);
   *r.mutable_boot() = PartitionByLabel(kLabelBoot);
+  *r.mutable_pst() = PartitionByLabel(kLabelPst);
   *r.mutable_home() = PartitionByLabel(kLabelHome);
 
   // Where an install may go.
@@ -171,6 +170,9 @@ v1::GetLayoutResponse StateReader::Layout() const {
     r.set_target_blocked_reason("running slot could not be determined");
   } else if (running_info.health() == v1::SLOT_HEALTH_TRIAL) {
     r.set_target_blocked_reason("running slot is in trial: confirm or roll back first");
+  } else if (!running_info.next_boot()) {
+    r.set_target_blocked_reason(upgrade_pending ? "an installed update is waiting for a reboot"
+                                                : "a rollback is waiting for a reboot");
   } else {
     r.set_recommended_target(running == v1::SLOT_A ? v1::SLOT_B : v1::SLOT_A);
   }

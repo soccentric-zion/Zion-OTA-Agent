@@ -3,85 +3,168 @@
 #include <unistd.h>
 
 #include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
+#include <iostream>
 #include <thread>
 
+#include "util/file.h"
 #include "util/proc.h"
-
-namespace fs = std::filesystem;
+#include "util/sha256.h"
 
 namespace zion::ota {
 namespace {
 
-std::string ReadAll(const std::string& p) {
-  std::ifstream f(p);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
+// Shared by both slots; pre-install.sh backs them up as *.prev.
+constexpr const char* kSharedFiles[] = {"Image", "system.dtb"};
+
+const v1::SlotInfo* Running(const v1::GetLayoutResponse& l) {
+  return l.slot_a().running() ? &l.slot_a() : l.slot_b().running() ? &l.slot_b() : nullptr;
 }
-void Touch(const std::string& p) { std::ofstream(p).close(); }
-v1::Slot Other(v1::Slot s) { return s == v1::SLOT_A ? v1::SLOT_B : v1::SLOT_A; }
+
+bool Exists(const std::string& p) { return ::access(p.c_str(), F_OK) == 0; }
 
 }  // namespace
 
 void BootControl::RemountBoot(bool rw) {
-  if (run_) RunCommand({"mount", "-o", rw ? "remount,rw" : "remount,ro", "/boot"});
+  if (run_ && RunCommand({"mount", "-o", rw ? "remount,rw" : "remount,ro", "/boot"}) != 0)
+    std::cerr << "zion-ota-agent: cannot remount /boot " << (rw ? "rw" : "ro") << "\n";
+}
+
+bool BootControl::SetEnv(const char* name, const char* value) {
+  if (!run_ || RunCommand({"fw_setenv", name, value}) == 0) return true;
+  std::cerr << "zion-ota-agent: fw_setenv " << name << " failed (boot_ok resets it on the next boot)\n";
+  return false;
+}
+
+std::optional<InstallJournal> BootControl::Journal() const {
+  return InstallJournal::Parse(ReadFileOrEmpty(Path(kJournalPath)));
+}
+
+std::optional<BootStateFile> BootControl::StateFile() const {
+  if (!Exists(Path(kBootStatePath))) return std::nullopt;
+  return BootStateFile::Parse(ReadFileOrEmpty(Path(kBootStatePath)));
+}
+
+std::string BootControl::BootId() const {
+  std::string id = ReadFileOrEmpty(Path("/proc/sys/kernel/random/boot_id"));
+  while (!id.empty() && id.back() == '\n') id.pop_back();
+  return id;
 }
 
 grpc::Status BootControl::Confirm(const v1::GetLayoutResponse& l, v1::Slot slot, bool force,
                                   std::string* detail) {
-  const v1::SlotInfo* running = l.slot_a().running() ? &l.slot_a() : l.slot_b().running() ? &l.slot_b() : nullptr;
+  const v1::SlotInfo* running = Running(l);
   if (!running)
     return Fail(grpc::StatusCode::FAILED_PRECONDITION, kConfirmWrongSlot, "running slot unknown");
   if (slot != running->slot())
     return Fail(grpc::StatusCode::INVALID_ARGUMENT, kConfirmWrongSlot, "only the running slot can be confirmed");
-  if (running->health() != v1::SLOT_HEALTH_TRIAL) {
+  if (running->health() == v1::SLOT_HEALTH_CONFIRMED) {
     *detail = "slot is already confirmed";
     return grpc::Status::OK;
   }
-  const std::string health = ReadAll(Path("/run/zion/health"));
-  if (!force && health.compare(0, 4, "FAIL") == 0)
+  const auto st = StateFile();
+  if (running->health() != v1::SLOT_HEALTH_TRIAL || (st && st->rollback))
+    return Fail(grpc::StatusCode::FAILED_PRECONDITION, kStateChanged, "this slot is being rolled back");
+  if (!force && ReadFileOrEmpty(Path("/run/zion/health")).compare(0, 4, "FAIL") == 0)
     return Fail(grpc::StatusCode::FAILED_PRECONDITION, kHealthCheckFailing,
                 "the device health check reports FAIL; fix it or confirm with force");
 
   RemountBoot(true);
-  const std::string state_path = Path("/boot/boot_state");
-  std::string st = ReadAll(state_path);
-  const std::string slot_name = running->slot() == v1::SLOT_B ? "b" : "a";
-  auto pos = st.find("confirmed=false");
-  if (pos != std::string::npos) st.replace(pos, 15, "confirmed=true");
-  else if (st.find("confirmed=true") == std::string::npos)
-    st = "slot=" + slot_name + "\ntries_remaining=3\nconfirmed=true\n";
-  { std::ofstream(state_path) << st; }
-  Touch(Path("/boot/boot_ok"));  // consumed by boot.cmd.zion next boot: clears the rollback counter
-  ::sync();
-  RemountBoot(false);
-  if (run_) {
-    RunCommand({"fw_setenv", "upgrade_available", "0"});  // best effort, same as bootcount-reset
-    RunCommand({"fw_setenv", "bootcount", "0"});
+  // Disarm U-Boot's boot counter first. If power fails before the next step the slot is simply still
+  // on trial; the other order could leave a confirmed slot that U-Boot counts down and rolls back.
+  bool ok = RemoveFile(Path(kUpgradePending)) && SyncDirOf(Path(kUpgradePending));
+  BootStateFile good;
+  good.slot = running->slot();
+  good.tries_remaining = 3;
+  good.confirmed = true;
+  ok = ok && WriteFileAtomic(Path(kBootStatePath), good.Format());
+  if (ok) {
+    if (!WriteFileAtomic(Path(kBootOk), ""))  // makes boot.cmd.zion reset its counter
+      std::cerr << "zion-ota-agent: cannot write boot_ok\n";
+    ForgetInstall();
+    ::sync();
   }
+  RemountBoot(false);
+  if (!ok) return grpc::Status(grpc::StatusCode::INTERNAL, "cannot write the boot state; the slot is still on trial");
+  SetEnv("upgrade_available", "0");
+  SetEnv("bootcount", "0");
   *detail = "slot confirmed";
   return grpc::Status::OK;
 }
 
-void BootControl::RestoreKernel() {
-  RemountBoot(true);
-  for (const char* f : {"Image", "system.dtb"}) {
+void BootControl::ForgetInstall() {
+  bool ok = RemoveFile(Path(kJournalPath));
+  for (const char* f : kSharedFiles)
+    for (const char* ext : {".prev", ".tmp"}) ok = RemoveFile(Path(std::string("/boot/") + f + ext)) && ok;
+  SyncDirOf(Path(kJournalPath));
+  if (!ok) std::cerr << "zion-ota-agent: cannot remove install leftovers from /boot\n";
+}
+
+// Restores /boot/{Image,system.dtb}. With a journal the content is checked against the hashes taken
+// before the install, so a half-written backup is never used. The backups stay in place.
+bool BootControl::RestoreKernel(std::string* detail) {
+  const auto journal = Journal();
+  bool ok = true;
+  for (const char* f : kSharedFiles) {
     const std::string cur = Path(std::string("/boot/") + f), prev = cur + ".prev";
-    std::error_code ec;
-    if (fs::exists(prev, ec)) {
-      fs::copy_file(prev, cur, fs::copy_options::overwrite_existing, ec);
-      fs::remove(prev, ec);
+    if (journal) {
+      const auto it = journal->sha256.find(f);
+      if (it == journal->sha256.end() || Sha256File(cur) == it->second) continue;
+      if (Sha256File(prev) != it->second) {
+        ok = false;
+        *detail += std::string("no intact backup of /boot/") + f + "; ";
+        continue;
+      }
+    } else if (!Exists(prev)) {
+      continue;
+    }
+    if (!CopyFileAtomic(prev, cur)) {
+      ok = false;
+      *detail += std::string("cannot restore /boot/") + f + "; ";
     }
   }
+  if (!ok) std::cerr << "zion-ota-agent: ERROR: " << *detail << "\n";
+  return ok;
+}
+
+bool BootControl::Revert(v1::Slot back, v1::Slot failed, std::string* detail) {
+  RemountBoot(true);
+  const auto st = StateFile();
+  const bool b_selected = Exists(Path(kSlotBMarker));
+  bool ok = true;
+  if (b_selected != (back == v1::SLOT_B) || Exists(Path(kUpgradePending)) || (st && !st->confirmed)) {
+    // Record the decision. After a power cut boot-watchdog.sh sees no tries left and finishes the
+    // rollback itself, and nothing confirms the slot meanwhile.
+    BootStateFile undo;
+    undo.slot = OtherSlot(back);
+    undo.rollback = true;
+    ok = WriteFileAtomic(Path(kBootStatePath), undo.Format());
+  }
+  // The kernel is shared, so it goes back before the old slot is selected. A kernel that cannot be
+  // restored is reported but does not keep us on the bad slot.
+  if (ok) RestoreKernel(detail);
+  if (ok) {
+    SetEnv("bootcount", "0");
+    ok = back == v1::SLOT_B ? WriteFileAtomic(Path(kSlotBMarker), "") : RemoveFile(Path(kSlotBMarker));
+    ok = ok && RemoveFile(Path(kUpgradePending)) && RemoveFile(Path(kBootOk)) && SyncDirOf(Path(kUpgradePending));
+  }
+  if (ok) {
+    BootStateFile good;
+    good.slot = back;
+    good.tries_remaining = 3;
+    good.confirmed = true;
+    good.failed_slot = failed;
+    ok = WriteFileAtomic(Path(kBootStatePath), good.Format());
+  }
+  if (ok) ForgetInstall();
   ::sync();
   RemountBoot(false);
+  if (ok) SetEnv("upgrade_available", "0");
+  else *detail += "cannot write the boot state";
+  return ok;
 }
 
 grpc::Status BootControl::Rollback(const v1::GetLayoutResponse& l, std::string* detail, bool* reboot) {
-  const v1::SlotInfo* running = l.slot_a().running() ? &l.slot_a() : l.slot_b().running() ? &l.slot_b() : nullptr;
+  const v1::SlotInfo* running = Running(l);
   if (!running)
     return Fail(grpc::StatusCode::FAILED_PRECONDITION, kNotReadyToReboot, "running slot unknown");
   const bool trial = running->health() == v1::SLOT_HEALTH_TRIAL;
@@ -90,29 +173,64 @@ grpc::Status BootControl::Rollback(const v1::GetLayoutResponse& l, std::string* 
     return Fail(grpc::StatusCode::FAILED_PRECONDITION, kNotReadyToReboot, "nothing to roll back");
 
   // Slot to return to: the other one if we are running the trial slot, else the running one.
-  const v1::Slot back = trial ? Other(running->slot()) : running->slot();
-  RemountBoot(true);
-  if (back == v1::SLOT_B) Touch(Path("/boot/slot_b"));
-  else std::remove(Path("/boot/slot_b").c_str());
-  for (const char* m : {"upgrade_pending", "boot_state", "boot_ok"})
-    std::remove(Path(std::string("/boot/") + m).c_str());
-  RemountBoot(false);
-  RestoreKernel();
-  if (run_) {
-    RunCommand({"fw_setenv", "upgrade_available", "0"});
-    RunCommand({"fw_setenv", "bootcount", "0"});
-  }
+  std::string problem;
+  const bool ok = trial ? Revert(OtherSlot(running->slot()), running->slot(), &problem)
+                        : Revert(running->slot(), v1::SLOT_UNSPECIFIED, &problem);
+  if (!ok) return grpc::Status(grpc::StatusCode::INTERNAL, "rollback failed: " + problem);
   *reboot = trial;
   *detail = trial ? "rolled back; reboot required" : "pending update cancelled";
+  if (!problem.empty()) *detail += " (" + problem + ")";
   return grpc::Status::OK;
 }
 
+grpc::Status BootControl::BeginInstall(InstallJournal j) {
+  for (const char* f : kSharedFiles) {
+    const std::string h = Sha256File(Path(std::string("/boot/") + f));
+    if (!h.empty()) j.sha256[f] = h;
+  }
+  j.boot_id = BootId();
+  RemountBoot(true);
+  // A leftover boot_ok would make U-Boot drop upgrade_pending on the first boot of the new slot and
+  // so disable its rollback counter.
+  bool ok = RemoveFile(Path(kBootOk));
+  ForgetInstall();
+  ok = ok && WriteFileAtomic(Path(kJournalPath), j.Format());
+  RemountBoot(false);
+  return ok ? grpc::Status::OK : grpc::Status(grpc::StatusCode::INTERNAL, "cannot write to /boot; install not started");
+}
+
+bool BootControl::MarkInstalled() {
+  auto j = Journal();
+  if (!j) return false;
+  j->installed = true;
+  RemountBoot(true);
+  bool ok = RemoveFile(Path(kBootOk)) && WriteFileAtomic(Path(kJournalPath), j->Format());
+  ::sync();
+  RemountBoot(false);
+  return ok;
+}
+
+bool BootControl::ArmTrial(v1::Slot slot) {
+  BootStateFile st;
+  st.slot = slot;
+  st.tries_remaining = 3;
+  RemountBoot(true);
+  const bool ok = WriteFileAtomic(Path(kBootStatePath), st.Format()) && WriteFileAtomic(Path(kUpgradePending), "");
+  RemountBoot(false);
+  return ok;
+}
+
 void BootControl::Reboot(unsigned delay) {
-  std::thread([this, delay] {
+  if (!reboot_hook_ && !run_) return;
+  // Copies, so the thread does not depend on this object.
+  std::thread([hook = reboot_hook_, delay] {
     std::this_thread::sleep_for(std::chrono::seconds(delay));
     ::sync();
-    if (reboot_hook_) reboot_hook_(delay);
-    else if (run_) RunCommand({"/sbin/reboot"});
+    if (hook) { hook(delay); return; }
+    for (;;) {  // a rollback is only complete after the restart, so keep asking
+      if (RunCommand({"/sbin/reboot"}) != 0) std::cerr << "zion-ota-agent: reboot command failed\n";
+      std::this_thread::sleep_for(std::chrono::seconds(60));
+    }
   }).detach();
 }
 

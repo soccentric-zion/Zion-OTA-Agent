@@ -36,6 +36,10 @@ TEST(Layout, HealthySlotA) {
   EXPECT_EQ(l.recommended_target(), v1::SLOT_B);
   EXPECT_TRUE(l.target_blocked_reason().empty());
   EXPECT_EQ(l.home().mountpoint(), "/home");
+  EXPECT_EQ(l.home().device(), "/dev/sda5");
+  EXPECT_EQ(l.pst().device(), "/dev/sda4");
+  EXPECT_EQ(l.pst().mountpoint(), "/pst");
+  EXPECT_EQ(l.pst().used_bytes(), 10u);
   EXPECT_EQ(l.staging_free_bytes(), 7900u);
   EXPECT_EQ(l.install_phase(), v1::PHASE_IDLE);
 }
@@ -64,6 +68,33 @@ TEST(Layout, InstalledPendingBoot) {
   EXPECT_EQ(l.slot_b().health(), v1::SLOT_HEALTH_PENDING_BOOT);
   EXPECT_TRUE(l.boot_state().upgrade_pending());
   EXPECT_EQ(l.boot_state().tries_remaining(), 3u);
+  // A is the good, confirmed slot; it is not "on trial" because B is armed.
+  EXPECT_EQ(l.slot_a().health(), v1::SLOT_HEALTH_CONFIRMED);
+  EXPECT_EQ(l.recommended_target(), v1::SLOT_UNSPECIFIED);
+  EXPECT_NE(l.target_blocked_reason().find("reboot"), std::string::npos);
+}
+
+TEST(Layout, RolledBackByUboot) {
+  auto p = FakeProbe::Healthy();  // runs A; U-Boot removed slot_b and upgrade_pending
+  p->files["/boot/boot_state"] = "slot=b\ntries_remaining=1\nconfirmed=false\n";
+  auto l = Make(p).Layout();
+  EXPECT_EQ(l.slot_a().health(), v1::SLOT_HEALTH_CONFIRMED);
+  EXPECT_EQ(l.slot_b().health(), v1::SLOT_HEALTH_FAILED);
+  EXPECT_EQ(l.recommended_target(), v1::SLOT_B);
+}
+
+TEST(Layout, NeverJudgedSlotIsOnTrial) {
+  auto p = FakeProbe::Healthy();
+  p->root_device = "/dev/sda3";
+  p->exist.insert("/boot/slot_b");  // post-install was cut off: the state still describes A
+  p->files["/boot/boot_state"] = "slot=a\ntries_remaining=3\nconfirmed=true\n";
+  EXPECT_EQ(Make(p).Layout().slot_b().health(), v1::SLOT_HEALTH_TRIAL);
+}
+
+TEST(Layout, DamagedStateFileIsATrial) {
+  auto p = FakeProbe::Healthy();
+  p->files["/boot/boot_state"] = "";
+  EXPECT_EQ(Make(p).Layout().slot_a().health(), v1::SLOT_HEALTH_TRIAL);
 }
 
 TEST(Layout, TrialSlotBlocksInstall) {

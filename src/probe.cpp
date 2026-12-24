@@ -13,6 +13,7 @@ namespace {
 
 struct MountInfoLine {
   std::string majmin;
+  std::string root;  // "/" unless this is a bind mount of a subdirectory
   std::string mountpoint;
   std::string fstype;
   std::string source;
@@ -41,9 +42,12 @@ class RealProbe final : public Probe {
     return access(Join(path).c_str(), F_OK) == 0;
   }
 
+  // The GPT partition name comes first: it belongs to the partition, while the filesystem label is
+  // replaced when swupdate writes a rootfs image over the slot.
   std::string LabelDevice(const std::string& label) const override {
     char buf[PATH_MAX];
-    if (!realpath(Join("/dev/disk/by-label/" + label).c_str(), buf)) return "";
+    if (!realpath(Join("/dev/disk/by-partlabel/" + label).c_str(), buf) &&
+        !realpath(Join("/dev/disk/by-label/" + label).c_str(), buf)) return "";
     std::string r = buf;
     if (!root_.empty() && r.compare(0, root_.size(), root_) == 0) r.erase(0, root_.size());
     return r;
@@ -63,7 +67,7 @@ class RealProbe final : public Probe {
 
   std::optional<MountEntry> MountFor(const std::string& device) const override {
     for (const auto& m : MountInfo())
-      if (m.source == device) return MountEntry{m.mountpoint, m.fstype};
+      if (m.source == device && m.root == "/") return MountEntry{m.mountpoint, m.fstype};
     return std::nullopt;
   }
 
@@ -100,6 +104,7 @@ class RealProbe final : public Probe {
       while (ls >> tok && tok != "-") {}
       MountInfoLine m;
       m.majmin = majmin;
+      m.root = rootp;
       m.mountpoint = mp;
       ls >> m.fstype >> m.source;
       out.push_back(std::move(m));

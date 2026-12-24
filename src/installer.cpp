@@ -275,13 +275,13 @@ void Installer::Run(std::string pkg, std::string id, v1::Slot target) {
   if (prog >= 0) ::close(prog);
 
   if (cancel_) {
-    if (wrote_boot || phase() >= v1::PHASE_WRITING_ROOTFS) boot_->RestoreKernel();
+    { std::string d; auto lk2 = boot_->Lock(); boot_->Revert(Other(target), v1::SLOT_UNSPECIFIED, &d); }
     finish(v1::PHASE_CANCELLED, "", 0);
     return;
   }
   const bool ok = exit_status == 0 && !saw_failure;
   if (!ok) {
-    if (wrote_boot) boot_->RestoreKernel();  // the shared kernel/DTB must still boot the old slot
+    { std::string d; auto lk2 = boot_->Lock(); boot_->Revert(Other(target), v1::SLOT_UNSPECIFIED, &d); }
     std::string msg = !fail_info.empty() ? fail_info : "swupdate-client exited with status " + std::to_string(exit_status);
     finish(v1::PHASE_FAILED, msg, kSwupdateFailed);
     return;
@@ -290,7 +290,7 @@ void Installer::Run(std::string pkg, std::string id, v1::Slot target) {
   const auto after = reader_->Layout();
   const v1::SlotInfo& t = target == v1::SLOT_A ? after.slot_a() : after.slot_b();
   if (!t.next_boot() || !after.boot_state().upgrade_pending()) {
-    boot_->RestoreKernel();
+    { std::string d; auto lk2 = boot_->Lock(); boot_->Revert(Other(target), v1::SLOT_UNSPECIFIED, &d); }
     finish(v1::PHASE_FAILED, "install finished but the new slot was not armed for boot", kSwupdateFailed);
     return;
   }

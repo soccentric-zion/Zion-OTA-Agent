@@ -42,11 +42,11 @@ struct FakeProbe : Probe {
   // A healthy KR260 booted from slot A, confirmed.
   static std::shared_ptr<FakeProbe> Healthy() {
     auto p = std::make_shared<FakeProbe>();
-    p->labels = {{"boot", "/dev/sda1"}, {"rootfs-a", "/dev/sda2"}, {"rootfs-b", "/dev/sda3"}, {"home", "/dev/sda4"}};
+    p->labels = {{"boot", "/dev/sda1"}, {"rootfs-a", "/dev/sda2"}, {"rootfs-b", "/dev/sda3"}, {"pst", "/dev/sda4"}, {"home", "/dev/sda5"}};
     p->root_device = "/dev/sda2";
-    p->mounts = {{"/dev/sda1", {"/boot", "vfat"}}, {"/dev/sda2", {"/", "ext4"}}, {"/dev/sda4", {"/home", "ext4"}}};
-    p->usage = {{"/boot", {100, 40, 60}}, {"/", {4000, 1500, 2500}}, {"/home", {8000, 100, 7900}}};
-    p->block_size = {{"/dev/sda1", 100}, {"/dev/sda2", 4000}, {"/dev/sda3", 4000}, {"/dev/sda4", 8000}};
+    p->mounts = {{"/dev/sda1", {"/boot", "vfat"}}, {"/dev/sda2", {"/", "ext4"}}, {"/dev/sda4", {"/pst", "ext4"}}, {"/dev/sda5", {"/home", "ext4"}}};
+    p->usage = {{"/boot", {100, 40, 60}}, {"/", {4000, 1500, 2500}}, {"/pst", {2000, 10, 1990}}, {"/home", {8000, 100, 7900}}};
+    p->block_size = {{"/dev/sda1", 100}, {"/dev/sda2", 4000}, {"/dev/sda3", 4000}, {"/dev/sda4", 2000}, {"/dev/sda5", 8000}};
     p->files["/etc/hostname"] = "zion-kr260\n";
     p->files["/etc/os-release"] = "PRETTY_NAME=\"Zion OS 1.4.0\"\nVERSION_ID=\"1.4.0\"\n";
     p->files["/proc/device-tree/model"] = std::string("Xilinx Kria KR260\0", 18);
