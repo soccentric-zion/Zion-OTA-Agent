@@ -1,7 +1,7 @@
 // BootControl: the only code that WRITES boot state (/boot markers, U-Boot env, reboot).
 // Agrees on the on-disk format with swupdate's post-install.sh, boot-watchdog.sh and boot.cmd.zion.
-// `root` is a path prefix (tests use a fake root); external commands (mount, fw_setenv, reboot)
-// only run when `run_commands` is true.
+// `root` is a path prefix (tests use a fake root); system changes (mount, fw_setenv, reboot)
+// only happen when `run_commands` is true.
 //
 // Every operation is ordered so that a power cut at any point leaves a state from which U-Boot, the
 // boot watchdog or the agent's own recovery ends on one bootable slot with its own kernel.

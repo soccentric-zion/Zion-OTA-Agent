@@ -1,18 +1,40 @@
 [Unit]
 Description=Zion OTA agent (gRPC over a local Unix socket)
 After=local-fs.target
-RequiresMountsFor=/home
+RequiresMountsFor=/home /boot
 
 [Service]
 Type=simple
+# "+": runs without the sandbox, which can only open a directory that exists (hence the "-" below).
+ExecStartPre=+/bin/mkdir -p -m 0750 /home/zion-ota
 ExecStart=/usr/sbin/zion-ota-agent --socket /run/zion-ota/agent.sock --auto-confirm
 Restart=on-failure
+RestartSec=2
 # /run/zion-ota (0750 root:zion-ota) is created by tmpfiles.d, shipped by the Yocto recipe.
 NoNewPrivileges=yes
+# Everything is read-only except the boot markers, the staging area, the socket directory and the
+# lock file of fw_setenv (/run/lock). swupdate's sockets in /tmp only need to be connected to.
 ProtectSystem=strict
-ReadWritePaths=/boot /home /run/zion-ota /dev /tmp /etc/fw_env.config
-ProtectKernelModules=yes
+# strict leaves /home writable.
+ReadOnlyPaths=/home /run
+ReadWritePaths=/boot -/home/zion-ota /run/zion-ota /run/lock
+# The only devices needed are the QSPI partitions of the U-Boot environment (fw_setenv). swupdate
+# itself runs in its own service and writes the slot there.
+DevicePolicy=closed
+DeviceAllow=char-mtd rw
+# CAP_SYS_ADMIN: remount /boot. CAP_CHOWN: group of the socket.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE
+PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

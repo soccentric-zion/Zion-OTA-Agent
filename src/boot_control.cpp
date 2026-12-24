@@ -1,8 +1,12 @@
 #include "boot_control.h"
 
+#include <sys/mount.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <iostream>
 #include <thread>
 
@@ -25,9 +29,20 @@ bool Exists(const std::string& p) { return ::access(p.c_str(), F_OK) == 0; }
 
 }  // namespace
 
+// The system call instead of mount(8), which would look up LABEL=boot from fstab and for that open
+// block devices, which the unit's sandbox does not allow.
 void BootControl::RemountBoot(bool rw) {
-  if (run_ && RunCommand({"mount", "-o", rw ? "remount,rw" : "remount,ro", "/boot"}) != 0)
-    std::cerr << "zion-ota-agent: cannot remount /boot " << (rw ? "rw" : "ro") << "\n";
+  if (!run_) return;
+  struct statvfs vfs;
+  unsigned long flags = MS_REMOUNT | (rw ? 0 : MS_RDONLY);
+  if (::statvfs("/boot", &vfs) == 0) {
+    if (vfs.f_flag & ST_NOSUID) flags |= MS_NOSUID;
+    if (vfs.f_flag & ST_NODEV) flags |= MS_NODEV;
+    if (vfs.f_flag & ST_NOEXEC) flags |= MS_NOEXEC;
+    if (vfs.f_flag & ST_NOATIME) flags |= MS_NOATIME;
+  }
+  if (::mount(nullptr, "/boot", nullptr, flags, nullptr) != 0)
+    std::cerr << "zion-ota-agent: cannot remount /boot " << (rw ? "rw" : "ro") << ": " << std::strerror(errno) << "\n";
 }
 
 bool BootControl::SetEnv(const char* name, const char* value) {
