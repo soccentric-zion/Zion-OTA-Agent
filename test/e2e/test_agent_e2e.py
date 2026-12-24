@@ -85,6 +85,7 @@ class FakeSwupdate:
         self.last_result = 0
         self.hold = threading.Event(); self.hold.set()       # cleared: pause while writing the rootfs
         self.conns = []
+        self.listeners = []
         self.stop = False
         self.prog = socket.socket(socket.AF_UNIX); self.prog.bind(self.prog_path); self.prog.listen(4)
         self.ctrl = socket.socket(socket.AF_UNIX); self.ctrl.bind(self.ctrl_path); self.ctrl.listen(4)
@@ -100,13 +101,29 @@ class FakeSwupdate:
             c.sendall(struct.pack("<I4s", 0x20000, b"ACK\0"))
             self.conns.append(c)
 
-    def _send(self, status, step=0, nsteps=4, pct=0, hnd=b"", img=b"", info=b""):
+    def _send(self, status, step=0, nsteps=7, pct=0, hnd=b"", img=b"", info=b""):
         msg = struct.pack(PROG_FMT, 0x20000, status, 0, 0, nsteps, step, pct, img, hnd, 1, len(info), info)
         for c in self.conns:
             try:
                 c.sendall(msg)
             except OSError:
                 pass
+
+    def _notify(self, status, error, level, text):
+        msg = (struct.pack("<IIiii", 0x14052001, 11, status, error, level) + text.encode()).ljust(3120, b"\0")
+        for c in self.listeners:
+            try:
+                c.sendall(msg)
+            except OSError:
+                pass
+
+    def _scripts(self, step, phase):
+        """swupdate runs every shellscript in every phase."""
+        for name in ("pre-install.sh", "post-install.sh"):
+            self._send(2, step, pct=0, hnd=b"shellscript", img=name.encode())
+            self._notify(4, 0, 1, f"ERROR util.c : read_lines_notify : 1169 : {name} {phase}: harmless stderr")
+            self._notify(2, 0, 4, f"[__run_cmd] : /tmp/scripts/{name} {phase}  command returned 0")
+            step += 1
 
     def _accept_ctrl(self):
         while not self.stop:
@@ -117,8 +134,11 @@ class FakeSwupdate:
             threading.Thread(target=self._serve_ctrl, args=(c,), daemon=True).start()
 
     def _serve_ctrl(self, c):
-        if c.recv(4, socket.MSG_PEEK) == struct.pack("<I", 0x14052001):  # ipc_message GET_STATUS
-            c.recv(3120, socket.MSG_WAITALL)
+        if c.recv(4, socket.MSG_PEEK) == struct.pack("<I", 0x14052001):  # ipc_message
+            if c.recv(3120, socket.MSG_WAITALL)[4] == 11:  # NOTIFY_STREAM, else GET_STATUS
+                c.sendall(struct.pack("<II", 0x14052001, 1).ljust(3120, b"\0"))
+                self.listeners.append(c)
+                return
             c.sendall(struct.pack("<IIiii", 0x14052001, 1, 2 if self.busy else 0, self.last_result, 0).ljust(3120, b"\0"))
             c.close()
             return
@@ -133,26 +153,31 @@ class FakeSwupdate:
         c.makefile().readline()
         boot = self.root / "boot"
         target = "b" if self.running_slot == "a" else "a"
-        self._send(1)
-        self._send(2, 1, pct=0, hnd=b"shellscript", img=b"pre-install.sh")
+        info = b'{"0": {"VERSION" : "1.5.0"}}'
+        self._notify(1, 0, 3, "Software Update started !")
+        self._send(1, info=info)
+        self._scripts(1, "preinst")
         kernel = (boot / "slot-b" if target == "b" else boot) / "Image"  # each slot has its own
         kernel.parent.mkdir(exist_ok=True)
         time.sleep(0.15)
         if self.mode == "cancellable" and c.recv(1) == b"":
-            self._send(4, info=b"stream ended")
+            self._send(4, info=info)
             return
         for pct in (0, 50, 100):
-            self._send(2, 2, pct=pct, hnd=b"raw", img=b"rootfs.ext4.gz")
+            self._send(2, 3, pct=pct, hnd=b"raw", img=b"rootfs.ext4.gz")
             time.sleep(0.1)
             self.hold.wait(30)
-        self._send(2, 3, pct=0, hnd=b"rawfile", img=b"Image")
+        self._send(2, 4, pct=0, hnd=b"rawfile", img=b"Image")
         if self.mode == "fail_boot":
             kernel.write_bytes(b"GARBAGE")  # half-written kernel
-            self._send(4, info=b"write error on /boot/Image")
+            self._notify(4, 0, 1, "ERROR raw_handler.c : install_raw_file : 255 : write error on /boot/Image")
+            self._notify(4, 1, 1, "Installation failed !")
+            self._scripts(4, "postfailure")
+            self._send(4, info=info)  # the info of the start message, never an error
             c.sendall(b"FAIL\n"); c.close()
             return
-        self._send(2, 3, pct=100, hnd=b"rawfile", img=b"Image")
-        self._send(2, 4, pct=0, hnd=b"shellscript", img=b"post-install.sh")
+        self._send(2, 4, pct=100, hnd=b"rawfile", img=b"Image")
+        self._scripts(5, "postinst")
         # post-install.sh
         (boot / "slot_b").unlink(missing_ok=True)
         if target == "b":
@@ -173,7 +198,7 @@ class FakeSwupdate:
 
 
 class Device:
-    def __init__(self, pb, tmp, key, pub, extra=()):
+    def __init__(self, pb, tmp, key, pub, extra=(), swupdate=FakeSwupdate, client=str(FAKE_CLIENT)):
         self.pb, self.stubs = pb
         self.base = Path(tempfile.mkdtemp(prefix="zo-"))
         self.root = self.base / "root"
@@ -182,7 +207,8 @@ class Device:
         (self.root / "boot/Image").write_bytes(b"OLDKERNEL" * 10)
         (self.root / "boot/system.dtb").write_bytes(b"OLDDTB" * 10)
         shutil.copy(pub, self.root / "etc/swupdate/swupdate-public.pem")
-        self.sw = FakeSwupdate(self.base, self.root)
+        self.sw = swupdate(self.base, self.root)
+        self.client = client
         self.sock = str(self.base / "a.sock")
         self.extra = list(extra)
         self.start()
@@ -190,7 +216,7 @@ class Device:
     def start(self):
         self.proc = subprocess.Popen(
             [AGENT, "--socket", self.sock, "--root", str(self.root), "--group", "nogroup-zz",
-             "--no-commands", "--swupdate-client", str(FAKE_CLIENT), "--swupdate-ctrl", self.sw.ctrl_path,
+             "--no-commands", "--swupdate-client", self.client, "--swupdate-ctrl", self.sw.ctrl_path,
              "--swupdate-progress", self.sw.prog_path, *self.extra], stderr=subprocess.DEVNULL)
         for _ in range(50):
             if os.path.exists(self.sock):
@@ -383,7 +409,7 @@ def test_failed_write_keeps_old_slot(dev, tmp_path, keys):
     r = dev.upload(make_swu(tmp_path / "ok.swu", keys[0]))
     start, events = run_install(dev, r.package_id)
     assert events[-1].phase == pb.PHASE_FAILED and events[-1].error_code == 1009
-    assert "write error" in events[-1].error
+    assert events[-1].error == "swupdate could not install the package: write error on /boot/Image"
     boot = dev.root / "boot"
     assert (boot / "Image").read_bytes() == b"OLDKERNEL" * 10      # the running slot's kernel
     assert not (boot / "upgrade_pending").exists() and not (boot / "slot_b").exists()

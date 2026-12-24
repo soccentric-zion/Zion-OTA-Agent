@@ -22,6 +22,9 @@ enum ErrorCode : int {
   kHealthCheckFailing = 1013,
   kBadUpload = 1014,
   kNoSuchPackage = 1015,
+  kPackageRefused = 1016,     // the package's pre-install script failed
+  kActivationFailed = 1017,   // its post-install script failed
+  kSwupdateUnreachable = 1018,
 };
 
 inline grpc::Status Fail(grpc::StatusCode c, ErrorCode code, const std::string& msg) {

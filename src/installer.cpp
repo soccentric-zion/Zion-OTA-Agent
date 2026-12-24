@@ -14,6 +14,7 @@
 #include <iostream>
 #include <vector>
 
+#include "failure_reason.h"
 #include "util/proc.h"
 
 namespace zion::ota {
@@ -260,18 +261,18 @@ void Installer::ResumeInstall(InstallJournal j) {
     Finish(v1::PHASE_DONE_AWAITING_REBOOT, "", 0);
     return;
   }
-  std::string error = "the update agent restarted during the install; install it again";
+  std::string error = "The update agent restarted during the install. Install the package again.";
   Undo(j.target, &error);
   Finish(v1::PHASE_FAILED, error, kSwupdateFailed);
 }
 
 void Installer::Run(std::string pkg, InstallJournal j) {
-  auto fail = [&](std::string error) {
+  auto fail = [&](std::string error, uint32_t code) {
     WaitForSwupdate();  // it may still be running after its client is gone
     if (stopping_) return;
     Undo(j.target, &error);
     if (cancel_) Finish(v1::PHASE_CANCELLED, "", 0);
-    else Finish(v1::PHASE_FAILED, error, kSwupdateFailed);
+    else Finish(v1::PHASE_FAILED, error, code);
   };
 
   // Connect to swupdate's progress socket first so no early message is missed.
@@ -288,10 +289,19 @@ void Installer::Run(std::string pkg, InstallJournal j) {
 
   Emit(v1::PHASE_PREPARING, 0, "", 0, prog_ok ? "connected to swupdate progress" : "swupdate progress unavailable; using exit status only");
 
+  SwupdateNotices notices(cfg_.ctrl_socket);
+  if (notices.fd() < 0) {
+    if (prog >= 0) ::close(prog);
+    fail("The update service (swupdate) does not answer.", kSwupdateUnreachable);
+    return;
+  }
+  FailureReason reason;
+  auto read_notices = [&] { for (const auto& n : notices.Read()) reason.Add(n); };
+
   int out[2];
   if (::pipe2(out, O_CLOEXEC) != 0) {
     if (prog >= 0) ::close(prog);
-    fail("cannot create pipe");
+    fail("The agent could not start swupdate-client (no pipe).", kSwupdateFailed);
     return;
   }
   const int pid = Spawn({cfg_.swupdate_client, "-s", cfg_.ctrl_socket, "-g", cfg_.progress_socket, pkg}, out[1]);
@@ -299,7 +309,7 @@ void Installer::Run(std::string pkg, InstallJournal j) {
   if (pid < 0) {
     ::close(out[0]);
     if (prog >= 0) ::close(prog);
-    fail("cannot start " + cfg_.swupdate_client);
+    fail("The agent could not start " + cfg_.swupdate_client + ".", kSwupdateFailed);
     return;
   }
   child_ = pid;
@@ -307,7 +317,7 @@ void Installer::Run(std::string pkg, InstallJournal j) {
 
   bool saw_failure = false, child_done = false, pipe_open = true;
   int exit_status = -1;
-  std::string linebuf, fail_info;
+  std::string linebuf;
   std::string pbuf;
   uint32_t last_pct = 0;
 
@@ -315,21 +325,21 @@ void Installer::Run(std::string pkg, InstallJournal j) {
     v1::InstallPhase ph = phase();
     std::string hnd(m.hnd_name, strnlen(m.hnd_name, sizeof m.hnd_name));
     std::string img(m.cur_image, strnlen(m.cur_image, sizeof m.cur_image));
-    std::string info(m.info, std::min<size_t>(strnlen(m.info, sizeof m.info), m.infolen ? m.infolen : sizeof m.info));
     uint32_t pct = m.nsteps ? std::min<uint32_t>(100, ((m.cur_step ? m.cur_step - 1 : 0) * 100 + m.cur_percent) / m.nsteps) : last_pct;
-    if (m.status == SW_FAILURE) { saw_failure = true; fail_info = info; return; }
+    if (m.status == SW_FAILURE) { saw_failure = true; return; }
     if (m.status == SW_SUCCESS || m.status == SW_DONE) return;
     if (m.status != SW_RUN && m.status != SW_PROGRESS && m.status != SW_START) return;
     if (hnd == "raw") ph = v1::PHASE_WRITING_ROOTFS;
     else if (hnd == "rawfile") ph = v1::PHASE_WRITING_BOOT;
     else if (hnd == "shellscript") ph = (phase() >= v1::PHASE_WRITING_ROOTFS) ? v1::PHASE_FINALIZING : v1::PHASE_PREPARING;
     last_pct = std::max(last_pct, pct);
-    Emit(ph, last_pct, img, m.cur_percent, "", "", 0);
+    Emit(ph, last_pct, CleanText(img), m.cur_percent, "", "", 0);
   };
 
   while (!child_done || pipe_open) {
-    pollfd fds[2] = {{pipe_open ? out[0] : -1, POLLIN, 0}, {prog_ok ? prog : -1, POLLIN, 0}};
-    ::poll(fds, 2, 200);
+    pollfd fds[3] = {{pipe_open ? out[0] : -1, POLLIN, 0}, {prog_ok ? prog : -1, POLLIN, 0}, {notices.fd(), POLLIN, 0}};
+    ::poll(fds, 3, 200);
+    read_notices();
     if (fds[0].revents & (POLLIN | POLLHUP)) {
       char b[4096];
       ssize_t n = ::read(out[0], b, sizeof b);
@@ -338,7 +348,7 @@ void Installer::Run(std::string pkg, InstallJournal j) {
         linebuf.append(b, static_cast<size_t>(n));
         size_t nl;
         while ((nl = linebuf.find('\n')) != std::string::npos) {
-          Emit(phase(), last_pct, "", 0, linebuf.substr(0, nl));
+          Emit(phase(), last_pct, "", 0, CleanText(linebuf.substr(0, nl)));
           linebuf.erase(0, nl + 1);
         }
       }
@@ -387,12 +397,14 @@ void Installer::Run(std::string pkg, InstallJournal j) {
   if (stopping_) return;
 
   if (cancel_ || exit_status != 0 || saw_failure) {
-    fail(!fail_info.empty() ? fail_info : "swupdate-client exited with status " + std::to_string(exit_status));
+    read_notices();  // swupdate sends its errors before the result that ended the client
+    const Failure f = reason.Result(exit_status);
+    fail(f.text, f.code);
     return;
   }
   // The post-install script must have armed the new slot; verify before reporting success.
   if (!Armed(j.target)) {
-    fail("install finished but the new slot was not armed for boot");
+    fail("The package was installed but did not select the new system for the next boot.", kActivationFailed);
     return;
   }
   { auto boot = boot_->Lock(); boot_->MarkInstalled(); }

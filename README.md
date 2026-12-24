@@ -30,6 +30,11 @@ With `--auto-confirm` (set in the systemd unit) the agent decides about a new sl
 A verdict that has not been rewritten for 45 s counts as no verdict. Any other first word (`STARTING`,
 `UNKNOWN`) is no verdict either. `ConfirmSlot` and `Rollback` still work and end the automatic decision.
 
+## Failure reasons
+A failed install always ends with a sentence and a code from `src/errors.h`. The reason is the first error on
+swupdate's notification stream; for a script it is the script's own `ERROR:` line (1016 pre-install,
+1017 post-install, 1018 swupdate does not answer).
+
 ## Power cuts and restarts
 `/boot/ota_journal` is written before `swupdate` starts. At start the agent uses it to settle an interrupted install: it finishes one that
 `swupdate` completed, and otherwise makes the old slot the only bootable one again.
@@ -38,9 +43,11 @@ A verdict that has not been rewritten for 45 s counts as no verdict. Any other f
 ```bash
 cmake -S . -B build && cmake --build build -j
 ./build/zion-ota-tests              # unit tests (gtest)
-python3 -m pytest test/e2e          # end-to-end: real binary + fake device root + fake swupdate
+python3 -m pytest test/e2e          # end-to-end: real binary + fake device root + fake swupdate;
+                                     # test_real_swupdate.py uses the real one if installed
 ```
-`make test` and `make test-e2e` run the same in Docker (`JOBS=4` limits the build).
+`make test` and `make test-e2e` run the same in Docker (`JOBS=4` limits the build). The image contains the
+swupdate release that the device ships.
 
 Requires CMake 3.16+, a C++17 compiler, protobuf, gRPC, OpenSSL and (for e2e) `grpcio-tools`, `pytest`.
 
