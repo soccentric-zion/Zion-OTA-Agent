@@ -19,8 +19,9 @@ RUN       :=
 IMAGE_DEP :=
 endif
 CMAKE     ?= cmake
+JOBS      ?= $(shell nproc)
 
-.PHONY: all build test clean help
+.PHONY: all build test test-e2e clean help
 
 .DEFAULT_GOAL := help
 
@@ -28,10 +29,13 @@ all: build
 
 build: $(IMAGE_DEP)
 	$(RUN) $(CMAKE) -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
-	$(RUN) $(CMAKE) --build $(BUILD_DIR) --parallel
+	$(RUN) $(CMAKE) --build $(BUILD_DIR) --parallel $(JOBS)
 
 test: build
 	$(RUN) ctest --test-dir $(BUILD_DIR) --output-on-failure
+
+test-e2e: build
+	$(RUN) env ZION_OTA_AGENT=$(abspath $(BUILD_DIR))/zion-ota-agent python3 -m pytest -p no:cacheprovider test/e2e
 
 clean:
 	rm -rf $(BUILD_DIR)
@@ -40,6 +44,7 @@ help:
 	@echo "Zion-OTA-Agent — available targets:"
 	@echo "  make build   Configure and build with CMake"
 	@echo "  make test    Build and run the unit tests"
+	@echo "  make test-e2e  Build and run the end-to-end tests (real binary, fake device)"
 	@echo "  make clean   Remove $(BUILD_DIR)/"
 	@echo "  make help    Show this help"
 

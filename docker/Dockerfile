@@ -5,4 +5,5 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
       build-essential cmake ninja-build pkg-config python3 python3-yaml git ca-certificates \
       protobuf-compiler protobuf-compiler-grpc libprotobuf-dev libgrpc++-dev \
       libyaml-cpp-dev libgtest-dev libgmock-dev libssl-dev \
+      openssl python3-pytest python3-grpcio python3-grpc-tools python3-setuptools \
  && rm -rf /var/lib/apt/lists/*
