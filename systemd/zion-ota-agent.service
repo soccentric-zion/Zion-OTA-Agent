@@ -5,7 +5,7 @@ RequiresMountsFor=/home
 
 [Service]
 Type=simple
-ExecStart=/usr/sbin/zion-ota-agent --socket /run/zion-ota/agent.sock
+ExecStart=/usr/sbin/zion-ota-agent --socket /run/zion-ota/agent.sock --auto-confirm
 Restart=on-failure
 # /run/zion-ota (0750 root:zion-ota) is created by tmpfiles.d, shipped by the Yocto recipe.
 NoNewPrivileges=yes

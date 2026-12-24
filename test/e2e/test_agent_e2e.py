@@ -572,3 +572,19 @@ def test_malformed_ids_and_hashes_are_refused(dev):
         with pytest.raises(grpc.RpcError) as e:
             dev.stub.UploadPackage(iter([pb.UploadRequest(header=pb.UploadHeader(size_bytes=1, **kw))]))
         assert code_of(e.value) == 1014
+
+
+def test_automatic_confirmation(pb, tmp_path, keys):
+    uptime = time.clock_gettime(time.CLOCK_BOOTTIME)
+    d = Device(pb, tmp_path, keys[0], keys[1], extra=["--auto-confirm", "--auto-confirm-times", f"2,2,{uptime + 60}"])
+    try:
+        for verdict, health in (("PASS", d.pb.SLOT_HEALTH_CONFIRMED), ("FAIL", d.pb.SLOT_HEALTH_FAILED)):
+            d.reboot_into("b", "trial")
+            d.restart_agent()
+            (d.root / "run/zion").mkdir(parents=True)
+            (d.root / "run/zion/health").write_text(verdict + ": x\n")
+            assert d.stub.GetLayout(d.pb.GetLayoutRequest()).slot_b.health == d.pb.SLOT_HEALTH_TRIAL
+            time.sleep(4.5)
+            assert d.stub.GetLayout(d.pb.GetLayoutRequest()).slot_b.health == health
+    finally:
+        d.close()

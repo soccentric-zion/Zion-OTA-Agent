@@ -17,12 +17,32 @@ UploadPackage / GetUploadStatus, InspectPackage (RSA-SHA256 + hardware compatibi
 StartInstall / WatchInstall / CancelInstall (drives `swupdate-client`, reads swupdate's progress
 socket), Reboot, ConfirmSlot (with health gate), Rollback, DiscardPackage.
 
+## Automatic confirmation
+With `--auto-confirm` (set in the systemd unit) the agent decides about a new slot by itself from
+`/run/zion/health`:
+
+| Verdict | Action |
+|---|---|
+| `PASS` for 60 s without interruption | confirm |
+| `FAIL` for 120 s without interruption | roll back and reboot |
+| not confirmed 10 minutes after boot | roll back and reboot (a current `PASS` may complete its 60 s) |
+
+A verdict that has not been rewritten for 45 s counts as no verdict. Any other first word (`STARTING`,
+`UNKNOWN`) is no verdict either. `ConfirmSlot` and `Rollback` still work and end the automatic decision.
+
+## Power cuts and restarts
+`/boot/ota_journal` is written before `swupdate` starts and records the hashes of the running slot's
+kernel and DTB. At start the agent uses it to settle an interrupted install: it finishes one that
+`swupdate` completed, and otherwise makes the old slot the only bootable one again.
+
 ## Build and test (host)
 ```bash
 cmake -S . -B build && cmake --build build -j
 ./build/zion-ota-tests              # unit tests (gtest)
 python3 -m pytest test/e2e          # end-to-end: real binary + fake device root + fake swupdate
 ```
+`make test` and `make test-e2e` run the same in Docker (`JOBS=4` limits the build).
+
 Requires CMake 3.16+, a C++17 compiler, protobuf, gRPC, OpenSSL and (for e2e) `grpcio-tools`, `pytest`.
 
 ## Run against a fake device

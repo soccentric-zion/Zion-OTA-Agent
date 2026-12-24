@@ -16,6 +16,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include "auto_confirm.h"
 #include "service_impl.h"
 #include "state_reader.h"
 
@@ -34,6 +35,8 @@ struct Args {
   std::string ctrl_socket = "/tmp/sockinstctrl";
   std::string progress_socket = "/tmp/swupdateprog";
   std::string pubkey;                  // default <root>/etc/swupdate/swupdate-public.pem
+  bool auto_confirm = false;           // decide about a slot on trial from /run/zion/health
+  zion::ota::AutoConfirmConfig auto_cfg;
   bool no_commands = false;            // never run mount/fw_setenv/reboot (tests, development)
 };
 
@@ -53,11 +56,17 @@ bool Parse(int argc, char** argv, Args* a) {
     else if (k == "--swupdate-ctrl") { if (!val(&a->ctrl_socket)) return false; }
     else if (k == "--swupdate-progress") { if (!val(&a->progress_socket)) return false; }
     else if (k == "--pubkey") { if (!val(&a->pubkey)) return false; }
+    else if (k == "--auto-confirm") { a->auto_confirm = true; }
+    else if (k == "--auto-confirm-times") {  // for tests: seconds PASS,FAIL,DEADLINE
+      std::string t;
+      if (!val(&t) || std::sscanf(t.c_str(), "%lf,%lf,%lf", &a->auto_cfg.confirm_after, &a->auto_cfg.fail_after,
+                                  &a->auto_cfg.deadline) != 3) return false;
+    }
     else if (k == "--no-commands") { a->no_commands = true; }
     else if (k == "--version") { std::cout << ZION_OTA_AGENT_VERSION << "\n"; std::exit(0); }
     else { std::cerr << "usage: zion-ota-agent [--socket PATH] [--root DIR] [--group NAME] [--staging-dir DIR]\n"
                                   "         [--swupdate-client PATH] [--swupdate-ctrl PATH] [--swupdate-progress PATH]\n"
-                                  "         [--pubkey PEM] [--no-commands] [--version]\n"; return false; }
+                                  "         [--pubkey PEM] [--auto-confirm] [--auto-confirm-times P,F,D] [--no-commands] [--version]\n"; return false; }
   }
   return true;
 }
@@ -115,6 +124,9 @@ int main(int argc, char** argv) {
     std::cerr << "zion-ota-agent: group '" << args.group << "' not found; socket is root-only\n";
   }
   std::cerr << "zion-ota-agent " << ZION_OTA_AGENT_VERSION << " listening on " << args.socket << "\n";
+
+  zion::ota::AutoConfirm auto_confirm(args.auto_cfg, args.root, reader, deps.boot);
+  if (args.auto_confirm) auto_confirm.Start();
 
   std::atomic<bool> stopping{false};
   std::thread waiter([&] {

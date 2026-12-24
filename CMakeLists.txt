@@ -53,7 +53,7 @@ set_target_properties(zion_ota_proto PROPERTIES COMPILE_OPTIONS "-w")
 
 add_library(zion_ota_core STATIC
   src/probe.cpp src/state_reader.cpp src/package_store.cpp src/package_inspector.cpp
-  src/boot_files.cpp src/boot_control.cpp src/swupdate_status.cpp src/installer.cpp src/service_impl.cpp src/util/sha256.cpp src/util/proc.cpp
+  src/boot_files.cpp src/boot_control.cpp src/swupdate_status.cpp src/auto_confirm.cpp src/installer.cpp src/service_impl.cpp src/util/sha256.cpp src/util/proc.cpp
   src/util/file.cpp)
 target_include_directories(zion_ota_core PUBLIC src)
 target_link_libraries(zion_ota_core PUBLIC zion_ota_proto OpenSSL::Crypto pthread)
@@ -70,7 +70,7 @@ if(ZION_OTA_BUILD_TESTS)
   find_package(GTest)
   if(GTest_FOUND)
     enable_testing()
-    add_executable(zion-ota-tests test/state_reader_test.cpp test/server_test.cpp test/boot_control_test.cpp test/recovery_test.cpp
+    add_executable(zion-ota-tests test/state_reader_test.cpp test/server_test.cpp test/boot_control_test.cpp test/recovery_test.cpp test/auto_confirm_test.cpp
       test/package_store_test.cpp)
     target_link_libraries(zion-ota-tests PRIVATE zion_ota_core GTest::gtest_main)
     add_test(NAME unit COMMAND zion-ota-tests)
