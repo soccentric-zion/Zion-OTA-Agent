@@ -54,7 +54,7 @@ def cpio_newc(entries):
     return out + t
 
 
-def make_swu(path, key, version="1.5.0", hw='"1.0"', sign=True):
+def make_swu(path, key, version="1.5.0", hw='"kv260-1.0"', sign=True):
     desc = f'software = {{ version = "{version}"; hardware-compatibility = [{hw}]; images: ( ); }};'.encode()
     entries = [("sw-description", desc)]
     if sign:
@@ -135,9 +135,8 @@ class FakeSwupdate:
         target = "b" if self.running_slot == "a" else "a"
         self._send(1)
         self._send(2, 1, pct=0, hnd=b"shellscript", img=b"pre-install.sh")
-        for f in ("Image", "system.dtb"):  # pre-install.sh backs up the shared kernel/DTB
-            if (boot / f).exists():
-                shutil.copy(boot / f, boot / (f + ".prev"))
+        kernel = (boot / "slot-b" if target == "b" else boot) / "Image"  # each slot has its own
+        kernel.parent.mkdir(exist_ok=True)
         time.sleep(0.15)
         if self.mode == "cancellable" and c.recv(1) == b"":
             self._send(4, info=b"stream ended")
@@ -148,7 +147,7 @@ class FakeSwupdate:
             self.hold.wait(30)
         self._send(2, 3, pct=0, hnd=b"rawfile", img=b"Image")
         if self.mode == "fail_boot":
-            (boot / "Image").write_bytes(b"GARBAGE")  # half-written kernel
+            kernel.write_bytes(b"GARBAGE")  # half-written kernel
             self._send(4, info=b"write error on /boot/Image")
             c.sendall(b"FAIL\n"); c.close()
             return
@@ -313,7 +312,7 @@ def test_upload_rejects_bad_checksum(dev, tmp_path, keys):
 
 @pytest.mark.parametrize("kw,code", [
     ({"sign": False}, 1001),
-    ({"hw": '"9.9"'}, 1002),
+    ({"hw": '"kr260-1.0"'}, 1002),
     ({"version": "1.0.0"}, 1003),
 ])
 def test_start_refused_before_any_write(dev, tmp_path, keys, kw, code):
@@ -378,7 +377,7 @@ def test_full_install_then_confirm(dev, tmp_path, keys):
     assert l.recommended_target == pb.SLOT_A
 
 
-def test_failed_write_restores_kernel_and_keeps_old_slot(dev, tmp_path, keys):
+def test_failed_write_keeps_old_slot(dev, tmp_path, keys):
     pb = dev.pb
     dev.sw.mode = "fail_boot"
     r = dev.upload(make_swu(tmp_path / "ok.swu", keys[0]))
@@ -386,7 +385,7 @@ def test_failed_write_restores_kernel_and_keeps_old_slot(dev, tmp_path, keys):
     assert events[-1].phase == pb.PHASE_FAILED and events[-1].error_code == 1009
     assert "write error" in events[-1].error
     boot = dev.root / "boot"
-    assert (boot / "Image").read_bytes() == b"OLDKERNEL" * 10      # restored from Image.prev
+    assert (boot / "Image").read_bytes() == b"OLDKERNEL" * 10      # the running slot's kernel
     assert not (boot / "upgrade_pending").exists() and not (boot / "slot_b").exists()
     l = dev.stub.GetLayout(pb.GetLayoutRequest())
     assert l.slot_a.running and l.slot_a.next_boot and l.recommended_target == pb.SLOT_B
@@ -409,12 +408,11 @@ def test_target_running_slot_refused(dev, tmp_path, keys):
 def test_rollback_from_trial(dev):
     pb = dev.pb
     dev.reboot_into("b", "trial")
-    (dev.root / "boot/Image.prev").write_bytes(b"PREVKERNEL")
     r = dev.stub.Rollback(pb.RollbackRequest())
     assert r.scheduled
     boot = dev.root / "boot"
     assert not (boot / "slot_b").exists() and not (boot / "upgrade_pending").exists()
-    assert (boot / "Image").read_bytes() == b"PREVKERNEL"
+    assert (boot / "Image").read_bytes() == b"OLDKERNEL" * 10
     with pytest.raises(grpc.RpcError) as e:                        # nothing left to roll back
         dev.stub.Rollback(pb.RollbackRequest())
     assert code_of(e.value) == 1011
@@ -503,6 +501,7 @@ def test_unknown_hardware_or_version_is_refused(dev, tmp_path, keys):
         dev.stub.StartInstall(pb.StartInstallRequest(package_id=r.package_id))
     assert code_of(e.value) == 1003
     (dev.root / "etc/swupdate/swupdate.cfg").write_text("")
+    (dev.root / "etc/hwrevision").unlink()
     with pytest.raises(grpc.RpcError) as e:
         dev.stub.StartInstall(pb.StartInstallRequest(package_id=r.package_id, allow_downgrade=True))
     assert code_of(e.value) == 1002

@@ -3,7 +3,6 @@
 // the shell scripts ignore keys they do not know.
 #pragma once
 #include <cstdint>
-#include <map>
 #include <optional>
 #include <string>
 
@@ -38,7 +37,6 @@ struct InstallJournal {
   std::string boot_id;                          // boot in which the install ran
   v1::Slot target = v1::SLOT_UNSPECIFIED;
   bool installed = false;                       // the install finished; only the reboot is missing
-  std::map<std::string, std::string> sha256;    // kernel files of the running slot -> hash before the install
 
   static std::optional<InstallJournal> Parse(const std::string& text);
   std::string Format() const;

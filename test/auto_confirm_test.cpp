@@ -56,6 +56,19 @@ TEST_F(Auto, AnInterruptionRestartsTheRun) {
   EXPECT_EQ(B(), v1::SLOT_HEALTH_CONFIRMED);
 }
 
+TEST_F(Auto, StartingAndUnknownAreNeitherPassNorFail) {
+  for (const char* v : {"STARTING: x", "UNKNOWN: health check is not running"}) {
+    RunUntil(t + 50, "PASS: all");
+    RunUntil(t + 100, "FAIL: x");
+    RunUntil(t + 16, v);  // ends the FAIL run, and does not continue a PASS run
+    RunUntil(t + 100, "FAIL: x");
+    RunUntil(t + 16, v);
+    EXPECT_TRUE(Undecided());
+  }
+  RunUntil(602, "UNKNOWN: x");
+  EXPECT_EQ(B(), v1::SLOT_HEALTH_FAILED);
+}
+
 TEST_F(Auto, ADeadHealthCheckNeverConfirms) {
   Health("PASS: all");
   RunUntil(599, "");
@@ -77,7 +90,6 @@ TEST_F(Auto, SustainedFailureRollsBack) {
   EXPECT_TRUE(Undecided());
   RunUntil(142, "FAIL: istate");
   EXPECT_EQ(B(), v1::SLOT_HEALTH_FAILED);
-  EXPECT_EQ(r.Read("/boot/Image"), "OLD-KERNEL");
 }
 
 TEST_F(Auto, NoVerdictRollsBackAtTheDeadline) {

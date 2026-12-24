@@ -27,7 +27,7 @@ struct FakeRoot {
       std::filesystem::create_symlink(std::string("../../") + p[1], dir + "/dev/disk/by-partlabel/" + p[0]);
     }
     Write("/etc/os-release", "VERSION_ID=\"1.4.0\"\n");
-    Write("/etc/hwrevision", "zion 1.0\n");
+    Write("/etc/hwrevision", "zion kv260-1.0\n");
     Write("/boot/Image", "OLD-KERNEL");
     Write("/boot/system.dtb", "OLD-DTB");
     Boot('a');
@@ -41,15 +41,16 @@ struct FakeRoot {
     Write("/proc/sys/kernel/random/boot_id", "boot-" + std::to_string(++n) + "\n");
     std::filesystem::remove_all(dir + "/run");
   }
-  // What pre-install, the image handlers and post-install leave behind.
+  // What the image handlers and post-install.sh leave behind.
   void Install(char target) {
-    for (const char* f : {"/boot/Image", "/boot/system.dtb"}) Write(std::string(f) + ".prev", Read(f));
-    Write("/boot/Image", "NEW-KERNEL");
-    Write("/boot/system.dtb", "NEW-DTB");
+    const std::string d = target == 'b' ? "/boot/slot-b" : "/boot";
+    Write(d + "/Image", "NEW-KERNEL");
+    Write(d + "/system.dtb", "NEW-DTB");
     Arm(target);
   }
   void Arm(char target) {
     if (target == 'b') Write("/boot/slot_b", ""); else Remove("/boot/slot_b");
+    if (target == 'a') Write("/boot/rollback_b", ""); else Remove("/boot/rollback_b");
     Write("/boot/upgrade_pending", "");
     Write("/boot/boot_state", std::string("slot=") + target + "\ntries_remaining=3\nconfirmed=false\n");
   }

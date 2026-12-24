@@ -12,14 +12,9 @@
 
 #include "util/file.h"
 #include "util/proc.h"
-#include "util/sha256.h"
 
 namespace zion::ota {
 namespace {
-
-// Slot A boots these from /boot, slot B from /boot/slot-b. Packages from before per-slot kernels
-// overwrite the pair in /boot for either slot, after pre-install.sh has saved it as *.prev.
-constexpr const char* kKernelFiles[] = {"Image", "system.dtb"};
 
 const v1::SlotInfo* Running(const v1::GetLayoutResponse& l) {
   return l.slot_a().running() ? &l.slot_a() : l.slot_b().running() ? &l.slot_b() : nullptr;
@@ -108,41 +103,8 @@ grpc::Status BootControl::Confirm(const v1::GetLayoutResponse& l, v1::Slot slot,
 }
 
 void BootControl::ForgetInstall() {
-  bool ok = RemoveFile(Path(kJournalPath)) && RemoveFile(Path(kRollbackB));
-  for (const char* f : kKernelFiles)
-    for (const char* ext : {".prev", ".tmp"}) ok = RemoveFile(Path(std::string("/boot/") + f + ext)) && ok;
-  SyncDirOf(Path(kJournalPath));
+  const bool ok = RemoveFile(Path(kJournalPath)) && RemoveFile(Path(kRollbackB)) && SyncDirOf(Path(kJournalPath));
   if (!ok) std::cerr << "zion-ota-agent: cannot remove install leftovers from /boot\n";
-}
-
-// Makes sure the slot we return to has the kernel and DTB it had before the install. With a journal the content is checked against the hashes taken
-// before the install, so a half-written backup is never used. The backups stay in place.
-bool BootControl::RestoreKernel(std::string* detail) {
-  std::map<std::string, std::string> want;  // file -> hash, "" = unknown
-  if (const auto journal = Journal()) {
-    want = journal->sha256;
-  } else {
-    for (const char* f : kKernelFiles)
-      if (Exists(Path(std::string("/boot/") + f + ".prev"))) want[f] = "";
-  }
-  bool ok = true;
-  for (const auto& [f, hash] : want) {
-    const std::string cur = Path("/boot/" + f), prev = cur + ".prev";
-    if (!hash.empty()) {
-      if (Sha256File(cur) == hash) continue;
-      if (Sha256File(prev) != hash) {
-        ok = false;
-        *detail += "no intact backup of /boot/" + f + "; ";
-        continue;
-      }
-    }
-    if (!CopyFileAtomic(prev, cur)) {
-      ok = false;
-      *detail += "cannot restore /boot/" + f + "; ";
-    }
-  }
-  if (!ok) std::cerr << "zion-ota-agent: ERROR: " << *detail << "\n";
-  return ok;
 }
 
 bool BootControl::Revert(v1::Slot back, v1::Slot failed, std::string* detail) {
@@ -158,9 +120,6 @@ bool BootControl::Revert(v1::Slot back, v1::Slot failed, std::string* detail) {
     undo.rollback = true;
     ok = WriteFileAtomic(Path(kBootStatePath), undo.Format());
   }
-  // The kernel may be shared, so it goes back before the old slot is selected. A kernel that cannot be
-  // restored is reported but does not keep us on the bad slot.
-  if (ok) RestoreKernel(detail);
   if (ok) {
     SetEnv("bootcount", "0");
     ok = back == v1::SLOT_B ? WriteFileAtomic(Path(kSlotBMarker), "") : RemoveFile(Path(kSlotBMarker));
@@ -198,17 +157,10 @@ grpc::Status BootControl::Rollback(const v1::GetLayoutResponse& l, std::string* 
   if (!ok) return grpc::Status(grpc::StatusCode::INTERNAL, "rollback failed: " + problem);
   *reboot = trial;
   *detail = trial ? "rolled back; reboot required" : "pending update cancelled";
-  if (!problem.empty()) *detail += " (" + problem + ")";
   return grpc::Status::OK;
 }
 
 grpc::Status BootControl::BeginInstall(InstallJournal j) {
-  const bool own_kernel = j.target == v1::SLOT_A && Exists(Path("/boot/slot-b/Image"));
-  for (const char* f : kKernelFiles) {
-    const std::string name = std::string(own_kernel ? "slot-b/" : "") + f;
-    const std::string h = Sha256File(Path("/boot/" + name));
-    if (!h.empty()) j.sha256[name] = h;
-  }
   j.boot_id = BootId();
   RemountBoot(true);
   // A leftover boot_ok would make U-Boot drop upgrade_pending on the first boot of the new slot and

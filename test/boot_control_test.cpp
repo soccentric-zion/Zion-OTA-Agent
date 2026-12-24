@@ -25,10 +25,9 @@ TEST(BootFiles, RoundTrip) {
   EXPECT_FALSE(r.confirmed);
   EXPECT_EQ(r.failed_slot, v1::SLOT_A);
   auto j = JournalFor(v1::SLOT_A);
-  j.sha256["Image"] = "abc";
   auto k = InstallJournal::Parse(j.Format());
   ASSERT_TRUE(k);
-  EXPECT_EQ(k->sha256["Image"], "abc");
+  EXPECT_EQ(k->install_id, "inst-1");
   EXPECT_FALSE(InstallJournal::Parse(""));
 }
 
@@ -39,7 +38,6 @@ TEST(BootControl, BeginInstallDisarmsStaleBootOk) {
   ASSERT_TRUE(b.BeginInstall(JournalFor(v1::SLOT_B)).ok());
   EXPECT_FALSE(r.Has("/boot/boot_ok"));
   ASSERT_TRUE(b.Journal());
-  EXPECT_EQ(b.Journal()->sha256.size(), 2u);
 }
 
 TEST(BootControl, ConfirmLeavesNothingThatCanRollBack) {
@@ -54,9 +52,7 @@ TEST(BootControl, ConfirmLeavesNothingThatCanRollBack) {
   EXPECT_TRUE(r.Has("/boot/boot_ok"));
   EXPECT_TRUE(r.Has("/boot/slot_b"));
   EXPECT_NE(r.Read("/boot/boot_state").find("confirmed=true"), std::string::npos);
-  EXPECT_FALSE(r.Has("/boot/Image.prev"));
   EXPECT_FALSE(r.Has("/boot/ota_journal"));
-  EXPECT_EQ(r.Read("/boot/Image"), "NEW-KERNEL");
   bool reboot = false;
   EXPECT_FALSE(b.Rollback(r.Reader()->Layout(), &d, &reboot).ok());
 }
@@ -88,8 +84,7 @@ TEST(BootControl, RollbackReturnsToEitherSlot) {
     EXPECT_TRUE(reboot);
     EXPECT_EQ(r.Has("/boot/slot_b"), back == 'b');
     EXPECT_FALSE(r.Has("/boot/upgrade_pending"));
-    EXPECT_EQ(r.Read("/boot/Image"), "OLD-KERNEL");
-    EXPECT_EQ(r.Read("/boot/system.dtb"), "OLD-DTB");
+    EXPECT_FALSE(r.Has("/boot/rollback_b"));
     // Until the restart the slot is neither confirmable nor an install source.
     auto l = r.Reader()->Layout();
     EXPECT_EQ((trial == 'a' ? l.slot_a() : l.slot_b()).health(), v1::SLOT_HEALTH_FAILED);
@@ -99,17 +94,6 @@ TEST(BootControl, RollbackReturnsToEitherSlot) {
     EXPECT_EQ((back == 'a' ? l.slot_a() : l.slot_b()).health(), v1::SLOT_HEALTH_CONFIRMED);
     EXPECT_EQ((trial == 'a' ? l.slot_a() : l.slot_b()).health(), v1::SLOT_HEALTH_FAILED);
   }
-}
-
-TEST(BootControl, DamagedBackupIsNeverRestored) {
-  FakeRoot r;
-  BootControl b(r.dir, false);
-  ASSERT_TRUE(b.BeginInstall(JournalFor(v1::SLOT_B)).ok());
-  r.Write("/boot/Image.prev", "OLD-KE");  // power failed while pre-install was copying
-  std::string d;
-  ASSERT_TRUE(b.Revert(v1::SLOT_A, v1::SLOT_UNSPECIFIED, &d));
-  EXPECT_EQ(r.Read("/boot/Image"), "OLD-KERNEL");
-  EXPECT_EQ(d, "");
 }
 
 TEST(BootControl, RollbackDecisionBlocksConfirm) {

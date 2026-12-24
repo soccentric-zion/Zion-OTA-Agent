@@ -4,7 +4,7 @@
 // only happen when `run_commands` is true.
 //
 // Every operation is ordered so that a power cut at any point leaves a state from which U-Boot, the
-// boot watchdog or the agent's own recovery ends on one bootable slot with its own kernel.
+// boot watchdog or the agent's own recovery ends on one bootable slot.
 #pragma once
 #include <functional>
 #include <mutex>
@@ -29,18 +29,18 @@ class BootControl {
   // Marks the running slot good. Idempotent for an already confirmed slot.
   grpc::Status Confirm(const v1::GetLayoutResponse& layout, v1::Slot slot, bool force,
                        std::string* detail);
-  // Returns to the previous slot (restores kernel/DTB, fixes markers). *reboot is true when the
+  // Returns to the previous slot (each slot has its own kernel, so only the markers change). *reboot is true when the
   // running system must be restarted to complete it.
   grpc::Status Rollback(const v1::GetLayoutResponse& layout, std::string* detail, bool* reboot);
 
-  // Records the shared boot files and disarms leftovers of earlier updates, before swupdate runs.
+  // Writes the journal and disarms leftovers of earlier updates, before swupdate runs.
   grpc::Status BeginInstall(InstallJournal j);
   bool MarkInstalled();
   // Makes `back` the only bootable slot again. `failed` is reported as failed (or unspecified).
   bool Revert(v1::Slot back, v1::Slot failed, std::string* detail);
   // Puts `slot` on trial when post-install was cut off after selecting it.
   bool ArmTrial(v1::Slot slot);
-  void ForgetInstall();  // drops the journal and the kernel backups
+  void ForgetInstall();  // drops the journal and rollback_b
 
   std::optional<InstallJournal> Journal() const;
   std::optional<BootStateFile> StateFile() const;
@@ -50,7 +50,6 @@ class BootControl {
  private:
   std::string Path(const std::string& p) const { return root_ + p; }
   void RemountBoot(bool rw);
-  bool RestoreKernel(std::string* detail);
   bool SetEnv(const char* name, const char* value);
 
   std::string root_;

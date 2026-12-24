@@ -31,8 +31,7 @@ A verdict that has not been rewritten for 45 s counts as no verdict. Any other f
 `UNKNOWN`) is no verdict either. `ConfirmSlot` and `Rollback` still work and end the automatic decision.
 
 ## Power cuts and restarts
-`/boot/ota_journal` is written before `swupdate` starts and records the hashes of the running slot's
-kernel and DTB. At start the agent uses it to settle an interrupted install: it finishes one that
+`/boot/ota_journal` is written before `swupdate` starts. At start the agent uses it to settle an interrupted install: it finishes one that
 `swupdate` completed, and otherwise makes the old slot the only bootable one again.
 
 ## Build and test (host)

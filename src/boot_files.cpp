@@ -1,6 +1,7 @@
 #include "boot_files.h"
 
 #include <cstdlib>
+#include <map>
 #include <sstream>
 
 namespace zion::ota {
@@ -27,8 +28,6 @@ v1::Slot ParseSlot(const std::string& s) {
   return s == "a" ? v1::SLOT_A : s == "b" ? v1::SLOT_B : v1::SLOT_UNSPECIFIED;
 }
 std::string SlotName(v1::Slot s) { return s == v1::SLOT_A ? "a" : s == v1::SLOT_B ? "b" : ""; }
-
-constexpr const char* kSha = "sha256.";
 
 }  // namespace
 
@@ -64,17 +63,12 @@ std::optional<InstallJournal> InstallJournal::Parse(const std::string& text) {
   j.package_id = kv["package_id"];
   j.boot_id = kv["boot_id"];
   j.installed = kv["installed"] == "true";
-  const std::string prefix = kSha;
-  for (const auto& [k, v] : kv)
-    if (k.compare(0, prefix.size(), prefix) == 0) j.sha256[k.substr(prefix.size())] = v;
   return j;
 }
 
 std::string InstallJournal::Format() const {
-  std::string t = "install_id=" + install_id + "\npackage_id=" + package_id + "\nboot_id=" + boot_id +
+  return "install_id=" + install_id + "\npackage_id=" + package_id + "\nboot_id=" + boot_id +
                   "\ntarget=" + SlotName(target) + "\ninstalled=" + (installed ? "true" : "false") + "\n";
-  for (const auto& [f, h] : sha256) t += kSha + f + "=" + h + "\n";
-  return t;
 }
 
 }  // namespace zion::ota

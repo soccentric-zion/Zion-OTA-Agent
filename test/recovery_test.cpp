@@ -25,15 +25,10 @@ struct Recovery : ::testing::Test {
   }
 };
 
-TEST_F(Recovery, PowerCutWhileWritingSharedKernel) {
+TEST_F(Recovery, PowerCutWhileWritingTheOtherSlot) {
   Begin(v1::SLOT_B);
-  r.Write("/boot/Image.prev", "OLD-KERNEL");
-  r.Write("/boot/system.dtb.prev", "OLD-DTB");
-  r.Write("/boot/Image", "NEW-K");
   r.Boot('a');
   EXPECT_EQ(Restart(), v1::PHASE_IDLE);
-  EXPECT_EQ(r.Read("/boot/Image"), "OLD-KERNEL");
-  EXPECT_FALSE(r.Has("/boot/Image.prev"));
   EXPECT_FALSE(r.Has("/boot/ota_journal"));
   auto l = r.Reader()->Layout();
   EXPECT_EQ(l.slot_a().health(), v1::SLOT_HEALTH_CONFIRMED);
@@ -58,10 +53,28 @@ TEST_F(Recovery, UbootRolledBack) {
   r.Remove("/boot/upgrade_pending");
   r.Boot('a');
   Restart();
-  EXPECT_EQ(r.Read("/boot/Image"), "OLD-KERNEL");
   auto l = r.Reader()->Layout();
   EXPECT_EQ(l.slot_a().health(), v1::SLOT_HEALTH_CONFIRMED);
   EXPECT_EQ(l.slot_b().health(), v1::SLOT_HEALTH_FAILED);
+}
+
+TEST_F(Recovery, RollbackCleanedUpByTheBootWatchdogIsStillReported) {
+  Begin(v1::SLOT_B);
+  r.Install('b');
+  ASSERT_TRUE(boot->MarkInstalled());
+  for (const char* f : {"slot_b", "upgrade_pending", "boot_state"}) r.Remove(std::string("/boot/") + f);
+  r.Boot('a');
+  Restart();
+  EXPECT_EQ(r.Reader()->Layout().slot_b().health(), v1::SLOT_HEALTH_FAILED);
+}
+
+TEST_F(Recovery, SlotAOnTrialMakesUbootReturnToB) {
+  Begin(v1::SLOT_A);
+  r.Boot('a');  // post-install was cut off before it armed the slot
+  Restart();
+  EXPECT_EQ(r.Reader()->Layout().slot_a().health(), v1::SLOT_HEALTH_TRIAL);
+  EXPECT_TRUE(r.Has("/boot/upgrade_pending"));
+  EXPECT_TRUE(r.Has("/boot/rollback_b"));
 }
 
 TEST_F(Recovery, NormalFirstBootKeepsTheTrial) {
@@ -84,23 +97,7 @@ TEST_F(Recovery, ConfirmCutOffAfterItsDecisiveStep) {
   r.Boot('b');
   Restart();
   EXPECT_FALSE(r.Has("/boot/ota_journal"));
-  EXPECT_FALSE(r.Has("/boot/Image.prev"));
-  EXPECT_EQ(r.Read("/boot/Image"), "NEW-KERNEL");
   EXPECT_EQ(r.Reader()->Layout().slot_b().health(), v1::SLOT_HEALTH_CONFIRMED);
-}
-
-TEST_F(Recovery, PerSlotKernelOfTheOtherSlotIsNotTouched) {
-  r.Write("/boot/slot_b", "");
-  r.Write("/boot/slot-b/Image", "KERNEL-B");
-  r.Write("/boot/slot-b/system.dtb", "DTB-B");
-  r.Boot('b');
-  Begin(v1::SLOT_A);
-  r.Write("/boot/Image", "NEW-K");  // half-written kernel of slot A
-  std::string d;
-  EXPECT_TRUE(boot->Revert(v1::SLOT_B, v1::SLOT_UNSPECIFIED, &d));
-  EXPECT_EQ(d, "");
-  EXPECT_EQ(r.Read("/boot/slot-b/Image"), "KERNEL-B");
-  EXPECT_TRUE(r.Has("/boot/slot_b"));
 }
 
 TEST_F(Recovery, CleanDeviceIsLeftAlone) {
