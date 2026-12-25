@@ -132,6 +132,7 @@ grpc::Status Installer::Start(const v1::StartInstallRequest& req, v1::StartInsta
   {
     auto boot = boot_->Lock();
     st = Check(req, &pkg, &j, &version);
+    j.version = CleanText(version);  // one line
     if (st.ok()) st = boot_->BeginInstall(j);
   }
   if (!st.ok()) {

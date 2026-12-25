@@ -36,6 +36,7 @@ struct InstallJournal {
   std::string install_id, package_id;
   std::string boot_id;                          // boot in which the install ran
   v1::Slot target = v1::SLOT_UNSPECIFIED;
+  std::string version;                          // of the package
   bool installed = false;                       // the install finished; only the reboot is missing
 
   static std::optional<InstallJournal> Parse(const std::string& text);

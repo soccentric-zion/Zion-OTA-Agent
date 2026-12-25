@@ -613,3 +613,16 @@ def test_automatic_confirmation(pb, tmp_path, keys):
             assert d.stub.GetLayout(d.pb.GetLayoutRequest()).slot_b.health == health
     finally:
         d.close()
+
+
+def test_waiting_slot_shows_the_package_version(dev, tmp_path, keys):
+    p = dev.pb
+    layout = lambda: dev.stub.GetLayout(p.GetLayoutRequest())  # noqa: E731
+    assert layout().slot_b.os_version == ""
+    _, ev = run_install(dev, dev.upload(make_swu(tmp_path / "v.swu", keys[0], version="1.5.0")).package_id)
+    assert ev[-1].phase == p.PHASE_DONE_AWAITING_REBOOT
+    assert (layout().slot_a.os_version, layout().slot_b.os_version) == ("1.4.0", "1.5.0")
+    dev.restart_agent(kill=True)
+    assert (layout().slot_a.os_version, layout().slot_b.os_version) == ("1.4.0", "1.5.0")
+    dev.stub.Rollback(p.RollbackRequest())  # cancelled: what is in the slot will not be started
+    assert layout().slot_b.os_version == ""

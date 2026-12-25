@@ -30,6 +30,9 @@ With `--auto-confirm` (set in the systemd unit) the agent decides about a new sl
 A verdict that has not been rewritten for 45 s counts as no verdict. Any other first word (`STARTING`,
 `UNKNOWN`) is no verdict either. `ConfirmSlot` and `Rollback` still work and end the automatic decision.
 
+## Status during an install
+The slot that waits for its first boot shows the version of the installed package, from `/boot/ota_journal`.
+
 ## Restarting
 The agent asks systemd to start `reboot.target`; `/sbin/reboot` does not work inside the unit's sandbox. The
 restart follows the answer to the client by 2 s. If it fails, `GetLayout` says so in `target_blocked_reason`,

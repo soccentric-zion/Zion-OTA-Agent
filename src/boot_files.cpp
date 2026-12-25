@@ -62,13 +62,14 @@ std::optional<InstallJournal> InstallJournal::Parse(const std::string& text) {
   j.install_id = kv["install_id"];
   j.package_id = kv["package_id"];
   j.boot_id = kv["boot_id"];
+  j.version = kv["version"];
   j.installed = kv["installed"] == "true";
   return j;
 }
 
 std::string InstallJournal::Format() const {
   return "install_id=" + install_id + "\npackage_id=" + package_id + "\nboot_id=" + boot_id +
-                  "\ntarget=" + SlotName(target) + "\ninstalled=" + (installed ? "true" : "false") + "\n";
+                  "\nversion=" + version + "\ntarget=" + SlotName(target) + "\ninstalled=" + (installed ? "true" : "false") + "\n";
 }
 
 }  // namespace zion::ota

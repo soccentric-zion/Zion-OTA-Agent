@@ -155,14 +155,20 @@ v1::GetLayoutResponse StateReader::Layout() const {
   std::string ver = OsReleaseValue(osr, "VERSION_ID");
   if (ver.empty()) ver = OsReleaseValue(osr, "VERSION");
 
+  std::optional<InstallJournal> journal;
+  if (auto text = probe_->ReadFile(kJournalPath)) journal = InstallJournal::Parse(*text);
+
   auto slot = [&](v1::SlotInfo* s, v1::Slot which, const char* label) {
     s->set_slot(which);
     *s->mutable_partition() = PartitionByLabel(label);
     s->set_running(which == running);
     s->set_next_boot(which == next_boot);
     s->set_health(Health(which, running, next_boot, upgrade_pending, st));
-    // Only the running slot's version is readable without mounting the other rootfs.
+    // Only the running slot's version is readable without mounting the other rootfs. For a slot that
+    // waits for its first boot it is the version of the package we installed there.
     if (which == running) s->set_os_version(ver);
+    else if (s->health() == v1::SLOT_HEALTH_PENDING_BOOT && journal && journal->target == which)
+      s->set_os_version(journal->version);
   };
   slot(r.mutable_slot_a(), v1::SLOT_A, kLabelSlotA);
   slot(r.mutable_slot_b(), v1::SLOT_B, kLabelSlotB);
