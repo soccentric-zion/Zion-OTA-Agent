@@ -31,6 +31,8 @@ A verdict that has not been rewritten for 45 s counts as no verdict. Any other f
 `UNKNOWN`) is no verdict either. `ConfirmSlot` and `Rollback` still work and end the automatic decision.
 
 ## Status during an install
+`GetLayout` and `GetInfo` wait at most 50 ms for a fresh read of the disk, then answer with the last known state
+while the read goes on in the background; the phase is always current. A read that takes over 1 s is logged once.
 The slot that waits for its first boot shows the version of the installed package, from `/boot/ota_journal`.
 
 ## Restarting

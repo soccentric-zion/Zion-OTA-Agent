@@ -91,14 +91,16 @@ int main(int argc, char** argv) {
   if (args.pubkey.empty()) args.pubkey = args.root + "/etc/swupdate/swupdate-public.pem";
   zion::ota::Deps deps;
   deps.reader = reader;
+  deps.layout = zion::ota::MakeLiveLayout(reader);
   deps.store = std::make_shared<zion::ota::PackageStore>(args.staging);
   deps.bus = std::make_shared<zion::ota::EventBus>();
   deps.boot = std::make_shared<zion::ota::BootControl>(args.root, real);
   deps.pubkey_path = args.pubkey;
   deps.installer = std::make_shared<zion::ota::Installer>(
       zion::ota::InstallerConfig{args.swupdate_client, args.ctrl_socket, args.progress_socket, args.pubkey},
-      reader, deps.store, deps.bus, deps.boot);
+      reader, deps.store, deps.bus, deps.boot, [l = deps.layout] { l->Refresh(); });
   deps.installer->Recover();
+  deps.layout->Refresh();  // it may have changed the boot state
   zion::ota::OtaServiceImpl service(deps);
 
   if (args.socket.size() >= sizeof(sockaddr_un::sun_path)) {

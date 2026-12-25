@@ -6,16 +6,24 @@
 #include <chrono>
 
 namespace zion::ota {
+namespace {
+// Status answers must come at once, also while an install keeps the card busy.
+constexpr std::chrono::milliseconds kFreshWait{50};
+}  // namespace
 
 grpc::Status OtaServiceImpl::GetInfo(grpc::ServerContext*, const v1::GetInfoRequest*, v1::GetInfoResponse* out) {
-  *out = d_.reader->Info();
+  std::chrono::seconds age;
+  *out = info_.Get(kFreshWait, &age);
+  out->set_uptime_seconds(out->uptime_seconds() + static_cast<uint64_t>(age.count()));
   for (const char* c : {"upload-resume", "cancel", "rollback", "watch-resume"}) out->add_capabilities(c);
   return grpc::Status::OK;
 }
 
 grpc::Status OtaServiceImpl::GetLayout(grpc::ServerContext*, const v1::GetLayoutRequest*, v1::GetLayoutResponse* out) {
-  *out = d_.reader->Layout();
-  out->set_install_phase(d_.installer->phase());
+  // The phase first: the installer refreshes the layout before it reports the end of an install.
+  const auto phase = d_.installer->phase();
+  *out = d_.layout->Get(kFreshWait);
+  out->set_install_phase(phase);
   const std::string problem = d_.boot->RebootProblem();
   if (!problem.empty()) out->set_target_blocked_reason(problem);
   return grpc::Status::OK;
@@ -170,6 +178,7 @@ grpc::Status OtaServiceImpl::ConfirmSlot(grpc::ServerContext*, const v1::Confirm
   std::string detail;
   auto boot = d_.boot->Lock();
   auto st = d_.boot->Confirm(d_.reader->Layout(), in->slot(), in->force(), &detail);
+  d_.layout->Refresh();
   out->set_confirmed(st.ok());
   out->set_detail(detail);
   return st;
@@ -181,6 +190,7 @@ grpc::Status OtaServiceImpl::Rollback(grpc::ServerContext*, const v1::RollbackRe
     bool reboot = false;
     auto boot = d_.boot->Lock();
     auto st = d_.boot->Rollback(d_.reader->Layout(), &detail, &reboot);
+    d_.layout->Refresh();
     if (!st.ok()) return st;
     out->set_detail(detail);
     if (reboot) d_.boot->Reboot(d_.default_reboot_delay);

@@ -116,6 +116,10 @@ grpc::Status PackageStore::Finish(const std::string& id, uint64_t size, const st
 
 bool PackageStore::Status(const std::string& id, uint64_t* received, bool* complete) const {
   if (!ValidId(id)) return false;
+  {
+    std::lock_guard<std::mutex> l(pin_mu_);
+    if (id == pin_id_) { *received = pin_size_; *complete = true; return true; }
+  }
   if (FileSize(Swu(id), received)) { *complete = true; return true; }
   *complete = false;
   return FileSize(Part(id), received);
@@ -134,8 +138,20 @@ void PackageStore::Discard(const std::string& id) {
   ::unlink(Swu(id).c_str());
 }
 
-void PackageStore::Pin(const std::string& id) { std::lock_guard<std::mutex> l(mu_); pinned_ = id; }
-void PackageStore::Unpin() { std::lock_guard<std::mutex> l(mu_); pinned_.clear(); }
+void PackageStore::Pin(const std::string& id) {
+  { std::lock_guard<std::mutex> l(mu_); pinned_ = id; }
+  uint64_t size = 0;
+  if (!ValidId(id) || !FileSize(Swu(id), &size)) return;
+  std::lock_guard<std::mutex> l(pin_mu_);
+  pin_id_ = id;
+  pin_size_ = size;
+}
+
+void PackageStore::Unpin() {
+  { std::lock_guard<std::mutex> l(pin_mu_); pin_id_.clear(); }
+  std::lock_guard<std::mutex> l(mu_);
+  pinned_.clear();
+}
 
 void PackageStore::SweepExcept(const std::string& keep) {
   // Caller holds mu_ (Begin) or no concurrent access (tests).

@@ -40,6 +40,10 @@ class PackageStore {
   std::string dir_;
   mutable std::mutex mu_;
   std::string pinned_;
+  // The pinned package cannot change; its status is answered without the disk, or mu_.
+  mutable std::mutex pin_mu_;
+  std::string pin_id_;
+  uint64_t pin_size_ = 0;
 };
 
 }  // namespace zion::ota

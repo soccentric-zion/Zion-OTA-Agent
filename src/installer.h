@@ -41,7 +41,7 @@ class Installer {
  public:
   Installer(InstallerConfig cfg, std::shared_ptr<const StateReader> reader,
             std::shared_ptr<PackageStore> store, std::shared_ptr<EventBus> bus,
-            std::shared_ptr<BootControl> boot);
+            std::shared_ptr<BootControl> boot, std::function<void()> before_end = {});
   ~Installer();
 
   // Call once before serving: finishes or undoes whatever a power cut, a rollback by the bootloader
@@ -77,6 +77,7 @@ class Installer {
   std::shared_ptr<PackageStore> store_;
   std::shared_ptr<EventBus> bus_;
   std::shared_ptr<BootControl> boot_;
+  std::function<void()> before_end_;  // runs before the end of an install is reported
 
   mutable std::mutex mu_;
   v1::InstallPhase phase_ = v1::PHASE_IDLE;

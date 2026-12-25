@@ -8,6 +8,7 @@
 #include "boot_control.h"
 #include "event_bus.h"
 #include "installer.h"
+#include "live_value.h"
 #include "package_store.h"
 #include "state_reader.h"
 #include "zion/ota/v1/ota.grpc.pb.h"
@@ -16,6 +17,7 @@ namespace zion::ota {
 
 struct Deps {
   std::shared_ptr<const StateReader> reader;
+  std::shared_ptr<LiveValue<v1::GetLayoutResponse>> layout;  // of `reader`; created if not given
   std::shared_ptr<PackageStore> store;
   std::shared_ptr<EventBus> bus;
   std::shared_ptr<BootControl> boot;
@@ -24,9 +26,16 @@ struct Deps {
   unsigned default_reboot_delay = 2;
 };
 
+inline std::shared_ptr<LiveValue<v1::GetLayoutResponse>> MakeLiveLayout(std::shared_ptr<const StateReader> r) {
+  return std::make_shared<LiveValue<v1::GetLayoutResponse>>("the slot state", [r] { return r->Layout(); });
+}
+
 class OtaServiceImpl final : public v1::Ota::Service {
  public:
-  explicit OtaServiceImpl(Deps d) : d_(std::move(d)) {}
+  explicit OtaServiceImpl(Deps d)
+      : d_(std::move(d)), info_("the device information", [r = d_.reader] { return r->Info(); }) {
+    if (!d_.layout) d_.layout = MakeLiveLayout(d_.reader);
+  }
 
   grpc::Status GetInfo(grpc::ServerContext*, const v1::GetInfoRequest*, v1::GetInfoResponse*) override;
   grpc::Status GetLayout(grpc::ServerContext*, const v1::GetLayoutRequest*, v1::GetLayoutResponse*) override;
@@ -50,6 +59,7 @@ class OtaServiceImpl final : public v1::Ota::Service {
                               v1::UploadResponse* out);
 
   Deps d_;
+  LiveValue<v1::GetInfoResponse> info_;
   std::mutex up_mu_;
   std::condition_variable up_cv_;
   grpc::ServerContext* up_ctx_ = nullptr;  // the active upload

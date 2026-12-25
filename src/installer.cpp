@@ -29,9 +29,9 @@ std::string NewInstallId() {
 
 Installer::Installer(InstallerConfig cfg, std::shared_ptr<const StateReader> reader,
                      std::shared_ptr<PackageStore> store, std::shared_ptr<EventBus> bus,
-                     std::shared_ptr<BootControl> boot)
+                     std::shared_ptr<BootControl> boot, std::function<void()> before_end)
     : cfg_(std::move(cfg)), reader_(std::move(reader)), store_(std::move(store)),
-      bus_(std::move(bus)), boot_(std::move(boot)) {}
+      bus_(std::move(bus)), boot_(std::move(boot)), before_end_(std::move(before_end)) {}
 
 Installer::~Installer() {
   stopping_ = true;  // leaves the journal in place: Recover() settles the install after the restart
@@ -171,6 +171,7 @@ grpc::Status Installer::Cancel(const std::string& id, std::string* detail, bool*
 }
 
 void Installer::Finish(v1::InstallPhase p, const std::string& error, uint32_t code) {
+  if (before_end_) before_end_();
   // Release the installer before the final event: a client may act on it at once.
   store_->Unpin();
   { std::lock_guard<std::mutex> l(mu_); active_ = false; resuming_ = false; phase_ = p; }
